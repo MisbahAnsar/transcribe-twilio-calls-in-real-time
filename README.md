@@ -16,12 +16,12 @@ cd transcribe-twilio-calls-in-real-time
 2. Install dependencies. Use Python 3.11 or newer:
 
 ```bash
-python3.14 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-On a machine where `python3` is already 3.11 or newer, `python3 -m venv .venv` is enough.
+If your system `python3` is older than 3.11, use a newer interpreter instead, for example `python3.14 -m venv .venv`.
 
 3. Add keys:
 

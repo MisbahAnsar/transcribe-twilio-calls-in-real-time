@@ -36,6 +36,17 @@ def track_label(track: str) -> str:
     return f"[{track:<8}]"
 
 
+def _close_details(exc: ConnectionClosed) -> tuple[int, str]:
+    """Return the close code and reason without the deprecated .code and .reason.
+
+    Matches the behavior of those attributes: the received close frame when
+    there is one, otherwise 1006 (abnormal closure) and an empty reason.
+    """
+    if exc.rcvd is None:
+        return 1006, ""
+    return int(exc.rcvd.code), exc.rcvd.reason
+
+
 def build_streaming_url(speech_model: str) -> str:
     query = urlencode(
         {
@@ -229,9 +240,10 @@ class AssemblyAISession:
                     continue
                 self._handle_server_message(message)
         except ConnectionClosed as exc:
-            self.last_close_code = exc.code
-            if not self.last_error_text and exc.reason:
-                self.last_error_text = exc.reason
+            close_code, close_reason = _close_details(exc)
+            self.last_close_code = close_code
+            if not self.last_error_text and close_reason:
+                self.last_error_text = close_reason
         finally:
             self._ready = False
             if self.ws is ws:
@@ -370,9 +382,10 @@ class AssemblyAISession:
                     continue
                 self._handle_server_message(raw)
         except ConnectionClosed as exc:
-            self.last_close_code = exc.code
-            if not self.last_error_text and exc.reason:
-                self.last_error_text = exc.reason
+            close_code, close_reason = _close_details(exc)
+            self.last_close_code = close_code
+            if not self.last_error_text and close_reason:
+                self.last_error_text = close_reason
             self._ready = False
             self.ws = None
 
@@ -447,9 +460,10 @@ class AssemblyAISession:
             await ws.send(json.dumps({"type": "Terminate"}))
             print(f"{track_label(self.track)} sent Terminate")
         except ConnectionClosed as exc:
+            close_code, close_reason = _close_details(exc)
             print(
                 f"{track_label(self.track)} could not send Terminate: "
-                f"close code={exc.code} reason={exc.reason}"
+                f"close code={close_code} reason={close_reason}"
             )
             await self._close_socket()
             return
@@ -469,9 +483,10 @@ class AssemblyAISession:
             except TimeoutError:
                 print(f"{track_label(self.track)} timed out waiting for Termination")
             except ConnectionClosed as exc:
-                self.last_close_code = exc.code
-                if not self.last_error_text and exc.reason:
-                    self.last_error_text = exc.reason
+                close_code, close_reason = _close_details(exc)
+                self.last_close_code = close_code
+                if not self.last_error_text and close_reason:
+                    self.last_error_text = close_reason
         else:
             try:
                 await asyncio.wait_for(
