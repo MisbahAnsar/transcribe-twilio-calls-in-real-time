@@ -57,7 +57,7 @@ In the Twilio Console, open Phone Numbers, Manage, Active numbers, then your num
 
 7. Make a call:
 
-Call the Twilio number and speak. Transcripts print in the server terminal, prefixed with `inbound` or `outbound`.
+Call the Twilio number and speak. Transcripts print in the server terminal, prefixed with `inbound` or `outbound`. On a plain inbound call where only the caller speaks, the outbound track can be silent; `scripts/make_test_call.py` plays a `<Say>` sentence so both tracks carry speech.
 
 To place an outbound test call instead, set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `TEST_TO_NUMBER`, and `PUBLIC_URL` in `.env`, then run:
 
@@ -84,3 +84,7 @@ curl -X POST "http://127.0.0.1:8000/debug/drop-session?track=inbound"
 ```
 
 The server logs the close, reconnects with backoff, sends audio buffered while the session was down, and transcripts resume.
+
+## Troubleshooting
+
+See [Troubleshooting](docs/transcribe-twilio-calls-in-real-time.md#troubleshooting) in the guide for trial-account `<Stream>` blocks, `wss://` URL rules, model mismatch warnings, silent outbound tracks, and close code `3007`.

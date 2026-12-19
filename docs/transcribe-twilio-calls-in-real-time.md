@@ -31,9 +31,11 @@ import json
 import os
 
 import websockets
-from fastapi import FastAPI, Request, WebSocket
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 
+load_dotenv()
 app = FastAPI()
 API_KEY = os.environ["ASSEMBLYAI_API_KEY"]
 ASSEMBLYAI_URL = (
@@ -58,7 +60,7 @@ async def voice(request: Request):
 @app.websocket("/media")
 async def media(ws: WebSocket):
     await ws.accept()
-    sessions = {}
+    sessions, terminated = {}, {}
     buffers = {"inbound": bytearray(), "outbound": bytearray()}
 
     async def open_session(track):
@@ -67,6 +69,7 @@ async def media(ws: WebSocket):
             additional_headers={"Authorization": API_KEY},
         )
         sessions[track] = assembly
+        terminated[track] = asyncio.Event()
 
         async def read_turns():
             async for raw in assembly:
@@ -77,30 +80,40 @@ async def media(ws: WebSocket):
                 elif message.get("type") == "Turn" and message.get("transcript"):
                     kind = "final" if message.get("end_of_turn") else "partial"
                     print(f"[{track}] ({kind}) {message['transcript']}")
+                elif message.get("type") == "Termination":
+                    terminated[track].set()
 
         asyncio.create_task(read_turns())
 
-    while True:
-        event = json.loads(await ws.receive_text())
-        if event["event"] == "start":
-            await open_session("inbound")
-            await open_session("outbound")
-        elif event["event"] == "media":
-            track = event["media"]["track"]
-            buffers[track].extend(base64.b64decode(event["media"]["payload"]))
-            # 8 kHz mu-law: 800 bytes is 100 ms.
-            if len(buffers[track]) >= 800:
-                await sessions[track].send(bytes(buffers[track][:800]))
-                del buffers[track][:800]
-        elif event["event"] == "stop":
-            for track, assembly in sessions.items():
-                remainder = bytes(buffers[track])
-                if 0 < len(remainder) < 160:
-                    remainder += bytes([0xFF] * (160 - len(remainder)))
-                if remainder:
-                    await assembly.send(remainder)
-                await assembly.send(json.dumps({"type": "Terminate"}))
-            break
+    async def close_sessions():
+        for track, assembly in sessions.items():
+            remainder = bytes(buffers[track])
+            if 0 < len(remainder) < 160:
+                remainder += bytes([0xFF] * (160 - len(remainder)))
+            if remainder:
+                await assembly.send(remainder)
+            await assembly.send(json.dumps({"type": "Terminate"}))
+            await terminated[track].wait()
+            await assembly.close()
+
+    try:
+        while True:
+            event = json.loads(await ws.receive_text())
+            if event["event"] == "start":
+                await open_session("inbound")
+                await open_session("outbound")
+            elif event["event"] == "media":
+                track = event["media"]["track"]
+                buffers[track].extend(base64.b64decode(event["media"]["payload"]))
+                # 8 kHz mu-law: 800 bytes is 100 ms.
+                if len(buffers[track]) >= 800:
+                    await sessions[track].send(bytes(buffers[track][:800]))
+                    del buffers[track][:800]
+            elif event["event"] == "stop":
+                await close_sessions()
+                break
+    except WebSocketDisconnect:
+        await close_sessions()
 ```
 
 The companion repo is a complete version of this relay, including reconnects and a clean wait for `Termination`. See [How do I run the companion repo?](#how-do-i-run-the-companion-repo).
@@ -239,6 +252,18 @@ If the Twilio socket drops, treat it like `stop`: flush, `Terminate`, wait for `
 To test recovery, force-close one AssemblyAI session mid-call and confirm that the log shows a reconnect and that transcripts resume. The companion repo exposes `POST /debug/drop-session?track=inbound` for that check.
 
 See [Common session errors and closures](https://www.assemblyai.com/docs/streaming/common-session-errors-and-closures).
+
+## Troubleshooting
+
+**No `start` event, and the caller hears that Stream is not available on trial accounts.** Twilio trial accounts block `<Stream>`. Upgrade the Twilio account, then place the call again.
+
+**The stream never connects.** The `<Stream url>` must use `wss://` and must not include query parameters. Put the public host in the URL path only, for example `wss://YOUR-NGROK-DOMAIN/media`.
+
+**The log warns that `Begin` reported a different model than requested.** Check the spelling of `speech_model`. Unrecognized query parameters are ignored, so a typo can leave the session on the default model. Confirm `configuration.model` is `assemblyai-stt-3-7-realtime`.
+
+**There are inbound transcripts and no outbound transcripts.** On a plain inbound call where only the caller speaks, the outbound track can be silent. Play audio on the call with `<Say>`, or run `scripts/make_test_call.py`, so both tracks carry speech.
+
+**The AssemblyAI session closes with code `3007`.** Each binary frame must hold 20 ms to 1000 ms of audio. At 8000 Hz mu-law that is 160 to 8000 bytes. Send about 800-byte frames, and pad a short remainder to at least 160 bytes before `Terminate`.
 
 ## How do I run the companion repo?
 

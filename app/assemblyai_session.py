@@ -85,7 +85,7 @@ class AssemblyAISession:
         self._ready = False
         self._closing = False
         self._fatal = False
-        self._force_closing = False
+        self._closing_event = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._begin_event = asyncio.Event()
@@ -124,10 +124,15 @@ class AssemblyAISession:
 
     async def flush_and_terminate(self) -> None:
         self._closing = True
-        if self._reconnect_task and not self._reconnect_task.done():
-            self._reconnect_task.cancel()
+        self._closing_event.set()
+        reconnect_task = self._reconnect_task
+        if (
+            reconnect_task is not None
+            and reconnect_task is not asyncio.current_task()
+            and not reconnect_task.done()
+        ):
             try:
-                await self._reconnect_task
+                await reconnect_task
             except asyncio.CancelledError:
                 pass
 
@@ -137,27 +142,7 @@ class AssemblyAISession:
                 self._down_buffer.clear()
             await self._flush_remainder_unlocked()
 
-        if self.ws is not None:
-            try:
-                await self.ws.send(json.dumps({"type": "Terminate"}))
-                print(f"{track_label(self.track)} sent Terminate")
-            except ConnectionClosed as exc:
-                print(
-                    f"{track_label(self.track)} could not send Terminate: "
-                    f"close code={exc.code} reason={exc.reason}"
-                )
-            else:
-                try:
-                    await asyncio.wait_for(
-                        self._termination_event.wait(),
-                        timeout=TERMINATION_TIMEOUT_SECONDS,
-                    )
-                except TimeoutError:
-                    print(
-                        f"{track_label(self.track)} timed out waiting for Termination"
-                    )
-
-        await self._close_socket()
+        await self._terminate_open_session(read_until_termination=False)
         if self._reader_task and not self._reader_task.done():
             try:
                 await asyncio.wait_for(self._reader_task, timeout=2)
@@ -166,10 +151,16 @@ class AssemblyAISession:
 
     async def force_close(self) -> None:
         """Close the AssemblyAI socket without Terminate so reconnect can be tested."""
-        self._force_closing = True
         print(f"{track_label(self.track)} debug: force-closing AssemblyAI session")
-        if self.ws is not None:
-            await self.ws.close()
+        ws = self.ws
+        if ws is None:
+            print(f"{track_label(self.track)} debug: no open AssemblyAI session")
+            return
+        await ws.close()
+        print(
+            f"{track_label(self.track)} debug: force-closed AssemblyAI session "
+            f"close code={ws.close_code}"
+        )
 
     async def _connect(self) -> None:
         self._begin_event = asyncio.Event()
@@ -222,7 +213,11 @@ class AssemblyAISession:
                 self._ready = False
                 return
 
-            await self._reconnect_with_backoff()
+            self._reconnect_task = asyncio.current_task()
+            try:
+                await self._reconnect_with_backoff()
+            finally:
+                self._reconnect_task = None
 
     async def _read_until_closed(self) -> None:
         ws = self.ws
@@ -303,22 +298,33 @@ class AssemblyAISession:
                 f"(attempt {attempt})"
             )
             try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                raise
+                await asyncio.wait_for(self._closing_event.wait(), timeout=delay)
+                return
+            except TimeoutError:
+                pass
             if self._closing:
                 return
             try:
                 await self._connect()
+                if self._closing:
+                    await self._terminate_open_session(read_until_termination=True)
+                    return
                 try:
                     await self._wait_for_begin()
                 except TimeoutError:
                     print(
                         f"{track_label(self.track)} reconnect timed out waiting for Begin"
                     )
+                    if self._closing:
+                        await self._terminate_open_session(read_until_termination=True)
+                        return
                     await self._close_socket()
                     delay = min(delay * 2, BACKOFF_CAP_SECONDS)
                     continue
+
+                if self._closing:
+                    await self._terminate_open_session(read_until_termination=True)
+                    return
 
                 if self._fatal or is_credential_error(
                     self.last_close_code, self.last_error_text
@@ -336,6 +342,8 @@ class AssemblyAISession:
 
                 await self._drain_down_buffer()
                 print(f"{track_label(self.track)} reconnected")
+                if self._closing:
+                    await self._terminate_open_session(read_until_termination=True)
                 return
             except InvalidStatus:
                 if self._fatal:
@@ -430,6 +438,50 @@ class AssemblyAISession:
         overflow = len(self._down_buffer) - DOWN_BUFFER_MAX_BYTES
         if overflow > 0:
             del self._down_buffer[:overflow]
+
+    async def _terminate_open_session(self, *, read_until_termination: bool) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            await ws.send(json.dumps({"type": "Terminate"}))
+            print(f"{track_label(self.track)} sent Terminate")
+        except ConnectionClosed as exc:
+            print(
+                f"{track_label(self.track)} could not send Terminate: "
+                f"close code={exc.code} reason={exc.reason}"
+            )
+            await self._close_socket()
+            return
+
+        if read_until_termination:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TERMINATION_TIMEOUT_SECONDS
+            try:
+                while not self._termination_event.is_set():
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                    if isinstance(raw, bytes):
+                        continue
+                    self._handle_server_message(raw)
+            except TimeoutError:
+                print(f"{track_label(self.track)} timed out waiting for Termination")
+            except ConnectionClosed as exc:
+                self.last_close_code = exc.code
+                if not self.last_error_text and exc.reason:
+                    self.last_error_text = exc.reason
+        else:
+            try:
+                await asyncio.wait_for(
+                    self._termination_event.wait(),
+                    timeout=TERMINATION_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                print(f"{track_label(self.track)} timed out waiting for Termination")
+
+        await self._close_socket()
 
     async def _close_socket(self) -> None:
         ws = self.ws

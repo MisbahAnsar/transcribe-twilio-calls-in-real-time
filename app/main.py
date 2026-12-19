@@ -73,7 +73,7 @@ async def voice(request: Request) -> Response:
     return Response(content=stream_twiml(stream_url), media_type="application/xml")
 
 
-@app.api_route("/debug/drop-session", methods=["GET", "POST"])
+@app.post("/debug/drop-session")
 async def debug_drop_session(track: str = "inbound") -> JSONResponse:
     """Force-close one AssemblyAI session so reconnect can be tested mid-call."""
     if track not in VALID_TRACKS:
