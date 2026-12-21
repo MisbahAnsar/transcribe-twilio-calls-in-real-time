@@ -1,0 +1,79 @@
+Run log: Transcribe Twilio calls in real time
+Date: December 21, 2026 (call started 11:36 PM IST)
+Setup: fresh clone of commit d001f90 from https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time
+Command: uvicorn app.main:app --host 127.0.0.1 --port 8000, exposed with a cloudflared quick tunnel (HTTPS/WSS)
+Test call: python scripts/make_test_call.py (outbound call from the Twilio number, TwiML with <Start><Stream track="both_tracks">, <Say>, and <Pause>)
+Versions: Python 3.14.7, fastapi 0.168.3, uvicorn 0.58.0, websockets 17.4, python-dotenv 1.2.4, twilio 9.14.1
+
+Notes:
+- Health check lines recorded before this call, from earlier setup checks and two earlier call attempts that were not answered, are omitted.
+- The first POST /debug/drop-session?track=inbound returned 404 because it arrived while the call was still opening its AssemblyAI sessions. It was sent again after the first inbound final transcript and returned 200, which force-closed the inbound session. The inbound session reconnected and replayed 28160 buffered bytes.
+- No phone numbers, API keys, or tokens appear in this log.
+
+===== Server startup =====
+INFO:     Started server process [94661]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+
+===== Live call CA236b36e0b8f267b1b2a5380eca79c379 =====
+INFO:     127.0.0.1:57286 - "GET /health HTTP/1.1" 200 OK
+INFO:     103.49.113.246:0 - "GET /health HTTP/1.1" 200 OK
+INFO:     98.94.1.8:0 - "WebSocket /media" [accepted]
+INFO:     connection open
+Twilio Media Stream connected protocol=Call version=0.2.0
+[call CA236b36e0b8f267b1b2a5380eca79c379] stream started, tracks=['inbound', 'outbound']
+[call CA236b36e0b8f267b1b2a5380eca79c379] mediaFormat encoding=audio/x-mulaw sampleRate=8000 channels=1
+[inbound ] session Begin id=633f8b19-5a43-4bac-9738-b38b9f0804d2, model=assemblyai-stt-3-7-realtime
+INFO:     127.0.0.1:57320 - "POST /debug/drop-session?track=inbound HTTP/1.1" 404 Not Found
+[outbound] session Begin id=643aa185-1266-4ebb-a22b-2040393afd9f, model=assemblyai-stt-3-7-realtime
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[outbound] (partial) This is a test call.
+[outbound] (partial) This is a test call.
+[outbound] This is a test call for real-time transcription.
+[outbound] (partial) Please speak after the beep.
+[outbound] (partial) Please speak after the beep.
+[outbound] (partial) Please speak after the beep.
+[outbound] Please speak after the tone.
+[inbound ] (partial) Hello, this is
+[inbound ] (partial) Hello, this is Missbar testing Real-time.
+[inbound ] (partial) Hello, this is Misbar testing real-time call transcription.
+[inbound ] (partial) Hello, this is Misbar testing real-time call transcription withilio media streams.
+[inbound ] (partial) Hello, this is Misbar testing Real-time call transcription with Twilio media streams and Assembly AI.
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams and Assembly AI.
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams and AI, the and
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams And the and agent audio tracks
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams And, both the caller and agent audio tracks are streaming live over
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams And, The caller and agent audio tracks are streaming live over.
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams And, The caller and Agent audio tracks are streaming live over WebSockets..
+[inbound ] (partial) Hello, this is Misbar testing Real-time call Transcription with Twilioio media streams And, The caller and Agent audio Tracks are streaming live WebSockets. Let's pause for a second.
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over WebSockets. Let's pause for a second and now I am speaking
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over ockets let's pause for a second, and now I am speaking one more sentence.
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over ockets let's pause for and now I am speaking one more to confirm the.
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over ockets let's pause for and I am speaking one more sentence to confirm the stream stays.
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over ockets let's pause for and I Speaking one more sentence to confirm the stream stays connected.
+[inbound ] (partial) Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and Agent audio tracks are streaming live over ockets let's pause for and I Speaking one more sentence to confirm the stream stays connected.
+[inbound ] Hello, this is Mizbah testing real-time call transcription with Twilio Media Streams and AssemblyAI. Both the caller and agent audio tracks are streaming live over WebSockets. Let's pause for a second, and now I am speaking one more sentence to confirm the stream stays connected.
+[inbound ] debug: force-closing AssemblyAI session
+[inbound ] AssemblyAI session dropped: close code=None error=(none)
+[inbound ] reconnecting in 0.5s (attempt 1)
+[inbound ] debug: force-closed AssemblyAI session close code=1000
+INFO:     127.0.0.1:57343 - "POST /debug/drop-session?track=inbound HTTP/1.1" 200 OK
+[inbound ] session Begin id=a602601c-64d4-4aab-9482-7425cfff6d76, model=assemblyai-stt-3-7-realtime
+[inbound ] sending 28160 buffered bytes after reconnect
+[inbound ] reconnected
+[inbound ] (partial) Final sentence.
+[inbound ] (partial) Final sentence confirms.
+[inbound ] (partial) Final sentence confirms.
+[inbound ] (partial) Final sentence confirms.
+[inbound ] Final sentence confirms reconnection worked.
+[call CA236b36e0b8f267b1b2a5380eca79c379] stream stopped, terminating sessions
+[inbound ] sent Terminate
+[inbound ] session Termination: 34s audio
+[outbound] sent Terminate
+[outbound] session Termination: 65s audio

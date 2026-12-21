@@ -285,4 +285,4 @@ The README lists the same steps in order: clone, install, add keys, run, expose 
 - [Select the speech model](https://www.assemblyai.com/docs/streaming/select-the-speech-model)
 - [Twilio Media Streams](https://www.twilio.com/docs/voice/media-streams)
 
-Last tested: pending the live-call run. Library versions: Python 3.14.7, fastapi 0.168.3, uvicorn 0.58.0, websockets 17.4, python-dotenv 1.2.4, twilio 9.14.1
+Last tested: December 21, 2026. Library versions: Python 3.14.7, fastapi 0.168.3, uvicorn 0.58.0, websockets 17.4, python-dotenv 1.2.4, twilio 9.14.1
