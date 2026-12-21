@@ -85,6 +85,11 @@ curl -X POST "http://127.0.0.1:8000/debug/drop-session?track=inbound"
 
 The server logs the close, reconnects with backoff, sends audio buffered while the session was down, and transcripts resume.
 
+## Verification
+
+- [docs/run-log.txt](docs/run-log.txt): server log from a real Twilio call made from a fresh clone on December 21, 2026. It shows live transcripts for the inbound and outbound tracks, a forced AssemblyAI disconnect mid-call with automatic reconnect and replay of buffered audio, and Terminate followed by Termination for both sessions when the call ended.
+- [docs/feedback.md](docs/feedback.md): trade-offs and notes on what was confusing in the AssemblyAI and Twilio docs while building and testing this sample.
+
 ## Troubleshooting
 
 See [Troubleshooting](docs/transcribe-twilio-calls-in-real-time.md#troubleshooting) in the guide for trial-account `<Stream>` blocks, `wss://` URL rules, model mismatch warnings, silent outbound tracks, and close code `3007`.
