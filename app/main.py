@@ -6,14 +6,17 @@ import json
 import os
 import sys
 from typing import Any
+from urllib.parse import parse_qsl
 from xml.sax.saxutils import escape
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
+from starlette.requests import HTTPConnection
+from twilio.request_validator import RequestValidator
 
-from app.call_session import VALID_TRACKS, CallSession
 from app.assemblyai_session import speech_model_from_env
+from app.call_session import VALID_TRACKS, CallSession
 
 load_dotenv()
 # Keep transcript lines visible while uvicorn is running.
@@ -26,13 +29,20 @@ _active_calls: dict[str, CallSession] = {}
 _latest_call_sid: str | None = None
 
 
-def public_base_url(request: Request) -> str:
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def public_base_url(connection: HTTPConnection) -> str:
     public_url = (os.getenv("PUBLIC_URL") or "").strip().rstrip("/")
     if public_url:
         return public_url
-    host = request.headers.get("host") or "localhost:8000"
-    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
-    scheme = forwarded_proto or request.url.scheme or "https"
+    host = connection.headers.get("host") or "localhost:8000"
+    forwarded_proto = (connection.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    scheme = forwarded_proto or connection.url.scheme or "https"
     return f"{scheme}://{host}"
 
 
@@ -45,6 +55,58 @@ def to_wss_url(base_url: str) -> str:
     if base.startswith("wss://") or base.startswith("ws://"):
         return base.replace("ws://", "wss://", 1)
     return "wss://" + base
+
+
+def build_signed_http_url(request: Request) -> str:
+    base = public_base_url(request)
+    url = f"{base}{request.url.path}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    return url
+
+
+def build_signed_ws_url(websocket: WebSocket) -> str:
+    base = to_wss_url(public_base_url(websocket))
+    url = f"{base}{websocket.url.path}"
+    if websocket.url.query:
+        url = f"{url}?{websocket.url.query}"
+    return url
+
+
+def parse_form_params(body: bytes) -> dict[str, Any]:
+    """Parse application/x-www-form-urlencoded POST parameters for signature checks."""
+    params: dict[str, Any] = {}
+    if not body:
+        return params
+    for key, value in parse_qsl(body.decode("utf-8"), keep_blank_values=True):
+        if key in params:
+            existing = params[key]
+            if isinstance(existing, list):
+                existing.append(value)
+            else:
+                params[key] = [existing, value]
+        else:
+            params[key] = value
+    return params
+
+
+def validate_twilio_signature(
+    url: str,
+    params: dict[str, Any],
+    signature: str | None,
+) -> tuple[bool, str]:
+    """Validate X-Twilio-Signature unless explicitly disabled for local testing."""
+    if not _env_flag("VALIDATE_TWILIO_SIGNATURE", default=True):
+        return True, ""
+    auth_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        return False, "TWILIO_AUTH_TOKEN is missing; cannot validate Twilio signature"
+    if not signature:
+        return False, "missing X-Twilio-Signature header"
+    validator = RequestValidator(auth_token)
+    if not validator.validate(url, params, signature):
+        return False, f"invalid X-Twilio-Signature for {url}"
+    return True, ""
 
 
 def stream_twiml(stream_url: str) -> str:
@@ -67,6 +129,15 @@ async def health() -> dict[str, str]:
 
 @app.post("/voice")
 async def voice(request: Request) -> Response:
+    body = await request.body()
+    params = parse_form_params(body)
+    signed_url = build_signed_http_url(request)
+    signature = request.headers.get("x-twilio-signature")
+    ok, reason = validate_twilio_signature(signed_url, params, signature)
+    if not ok:
+        print(f"POST /voice rejected: {reason}")
+        return Response(content="Forbidden", status_code=403)
+
     base = public_base_url(request)
     stream_url = f"{to_wss_url(base)}/media"
     print(f"POST /voice returning Stream url={stream_url}")
@@ -76,6 +147,8 @@ async def voice(request: Request) -> Response:
 @app.post("/debug/drop-session")
 async def debug_drop_session(track: str = "inbound") -> JSONResponse:
     """Force-close one AssemblyAI session so reconnect can be tested mid-call."""
+    if not _env_flag("ENABLE_DEBUG_ROUTES", default=False):
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
     if track not in VALID_TRACKS:
         return JSONResponse(
             {"ok": False, "error": "track must be inbound or outbound"},
@@ -103,6 +176,14 @@ async def debug_drop_session(track: str = "inbound") -> JSONResponse:
 @app.websocket("/media")
 async def media(websocket: WebSocket) -> None:
     global _latest_call_sid
+    signed_url = build_signed_ws_url(websocket)
+    signature = websocket.headers.get("x-twilio-signature")
+    ok, reason = validate_twilio_signature(signed_url, {}, signature)
+    if not ok:
+        print(f"WS /media rejected: {reason}")
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
     api_key = (os.getenv("ASSEMBLYAI_API_KEY") or "").strip()
     call: CallSession | None = None

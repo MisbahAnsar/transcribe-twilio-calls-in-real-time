@@ -21,15 +21,24 @@ BYTES_PER_MS = SAMPLE_RATE // 1000
 MIN_CHUNK_BYTES = 20 * BYTES_PER_MS
 TARGET_CHUNK_BYTES = 100 * BYTES_PER_MS
 MAX_CHUNK_BYTES = 1000 * BYTES_PER_MS
-# Keep at most 30 seconds of audio while a session is down.
+# Keep at most 30 seconds of audio while a session is down or catching up.
 DOWN_BUFFER_MAX_BYTES = 30 * SAMPLE_RATE
+# 30 seconds of 20 ms Twilio frames per track queue.
+QUEUE_MAX_FRAMES = 1500
 MULAW_SILENCE = 0xFF
-TERMINATION_TIMEOUT_SECONDS = 10
-BEGIN_TIMEOUT_SECONDS = 10
+TERMINATION_TIMEOUT_SECONDS = 10.0
+BEGIN_TIMEOUT_SECONDS = 10.0
+STARTUP_MAX_ATTEMPTS = 3
+STARTUP_BACKOFF_START_SECONDS = 0.5
+FINAL_RECONNECT_TIMEOUT_SECONDS = 5.0
 BACKOFF_START_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 8.0
 # Catch-up after reconnect stays under AssemblyAI's ~1.25x real-time throttle.
 CATCH_UP_SLEEP_SECONDS = 0.08
+
+
+class AuthenticationError(RuntimeError):
+    """Raised when AssemblyAI rejects the API key or account credentials."""
 
 
 def track_label(track: str) -> str:
@@ -47,7 +56,7 @@ def _close_details(exc: ConnectionClosed) -> tuple[int, str]:
     return int(exc.rcvd.code), exc.rcvd.reason
 
 
-def build_streaming_url(speech_model: str) -> str:
+def build_streaming_url(speech_model: str, ws_base: str = ASSEMBLYAI_WS_BASE) -> str:
     query = urlencode(
         {
             "speech_model": speech_model,
@@ -55,15 +64,20 @@ def build_streaming_url(speech_model: str) -> str:
             "sample_rate": SAMPLE_RATE,
         }
     )
-    return f"{ASSEMBLYAI_WS_BASE}?{query}"
+    return f"{ws_base}?{query}"
 
 
 def is_credential_error(close_code: int | None, error_text: str) -> bool:
-    """Return True when retrying with the same key cannot succeed."""
+    """Return True when retrying with the same key cannot succeed.
+
+    AssemblyAI uses close code 1008 for both rate limits ("Too many concurrent
+    sessions") and credential or account failures. Only the rate-limit message
+    is retryable.
+    """
     text = (error_text or "").lower()
+    if close_code in (401, 403):
+        return True
     if close_code == 1008:
-        if not text:
-            return False
         return "too many concurrent sessions" not in text
     credential_markers = (
         "invalid api key",
@@ -80,62 +94,189 @@ def is_credential_error(close_code: int | None, error_text: str) -> bool:
 class AssemblyAISession:
     """Connect, send mu-law audio, print transcripts, terminate, and reconnect."""
 
-    def __init__(self, track: str, api_key: str, speech_model: str) -> None:
+    def __init__(
+        self,
+        track: str,
+        api_key: str,
+        speech_model: str,
+        *,
+        ws_base: str = ASSEMBLYAI_WS_BASE,
+        startup_max_attempts: int = STARTUP_MAX_ATTEMPTS,
+        startup_backoff_start: float = STARTUP_BACKOFF_START_SECONDS,
+        backoff_start: float = BACKOFF_START_SECONDS,
+        backoff_cap: float = BACKOFF_CAP_SECONDS,
+        begin_timeout: float = BEGIN_TIMEOUT_SECONDS,
+        termination_timeout: float = TERMINATION_TIMEOUT_SECONDS,
+        final_reconnect_timeout: float = FINAL_RECONNECT_TIMEOUT_SECONDS,
+        catch_up_sleep: float = CATCH_UP_SLEEP_SECONDS,
+        down_buffer_max_bytes: int = DOWN_BUFFER_MAX_BYTES,
+        queue_max_frames: int = QUEUE_MAX_FRAMES,
+    ) -> None:
         self.track = track
         self.api_key = api_key
         self.speech_model = speech_model
-        self.url = build_streaming_url(speech_model)
+        self.url = build_streaming_url(speech_model, ws_base=ws_base)
+        self.startup_max_attempts = max(1, startup_max_attempts)
+        self.startup_backoff_start = startup_backoff_start
+        self.backoff_start = backoff_start
+        self.backoff_cap = backoff_cap
+        self.begin_timeout = begin_timeout
+        self.termination_timeout = termination_timeout
+        self.final_reconnect_timeout = final_reconnect_timeout
+        self.catch_up_sleep = catch_up_sleep
+        self.down_buffer_max_bytes = down_buffer_max_bytes
+
         self.ws: Any = None
         self.session_id: str | None = None
         self.last_error_text = ""
         self.last_close_code: int | None = None
+        self.dropped_bytes = 0
 
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=queue_max_frames)
         self._live_buffer = bytearray()
         self._down_buffer = bytearray()
-        self._send_lock = asyncio.Lock()
         self._ready = False
         self._closing = False
         self._fatal = False
         self._closing_event = asyncio.Event()
+        self._ready_event = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
+        self._sender_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._begin_event = asyncio.Event()
         self._termination_event = asyncio.Event()
+        self._last_drop_log_bytes = 0
 
     async def start(self) -> None:
-        await self._connect()
-        self._reader_task = asyncio.create_task(
-            self._reader(), name=f"assemblyai-reader-{self.track}"
-        )
-        try:
-            await asyncio.wait_for(self._begin_event.wait(), timeout=BEGIN_TIMEOUT_SECONDS)
-        except TimeoutError:
-            print(
-                f"{track_label(self.track)} timed out waiting for Begin; "
-                "continuing with audio send"
-            )
-            self._ready = True
-        if self._fatal:
-            raise RuntimeError(
-                f"{self.track} AssemblyAI session failed: "
-                f"{self.last_error_text or 'credential or account error'}"
-            )
+        """Connect to AssemblyAI, retrying transient errors and failing fast on auth errors."""
+        delay = self.startup_backoff_start
+        last_exc: Exception | None = None
 
-    async def send_audio(self, audio: bytes) -> None:
+        for attempt in range(1, self.startup_max_attempts + 1):
+            try:
+                await self._connect()
+                await self._wait_for_begin(timeout=self.begin_timeout)
+            except AuthenticationError:
+                await self._close_socket()
+                raise
+            except InvalidStatus as exc:
+                status = exc.response.status_code
+                await self._close_socket()
+                if status in (401, 403):
+                    self._fatal = True
+                    raise AuthenticationError(
+                        f"{self.track} AssemblyAI authentication failed (HTTP {status}): "
+                        "check ASSEMBLYAI_API_KEY"
+                    ) from exc
+                last_exc = exc
+                print(
+                    f"{track_label(self.track)} startup attempt {attempt}/"
+                    f"{self.startup_max_attempts} failed with HTTP {status}"
+                )
+            except TimeoutError as exc:
+                await self._close_socket()
+                last_exc = exc
+                print(
+                    f"{track_label(self.track)} startup attempt {attempt}/"
+                    f"{self.startup_max_attempts} timed out waiting for Begin"
+                )
+            except Exception as exc:
+                await self._close_socket()
+                last_exc = exc
+                print(
+                    f"{track_label(self.track)} startup attempt {attempt}/"
+                    f"{self.startup_max_attempts} failed: {exc}"
+                )
+            else:
+                if self._fatal or is_credential_error(
+                    self.last_close_code, self.last_error_text
+                ):
+                    self._fatal = True
+                    await self._close_socket()
+                    raise AuthenticationError(
+                        f"{self.track} AssemblyAI authentication failed: "
+                        f"{self.last_error_text or f'close code {self.last_close_code}'}"
+                    )
+                if self._begin_event.is_set():
+                    self._ready_event.set()
+                    self._reader_task = asyncio.create_task(
+                        self._reader(), name=f"assemblyai-reader-{self.track}"
+                    )
+                    self._sender_task = asyncio.create_task(
+                        self._sender(), name=f"assemblyai-sender-{self.track}"
+                    )
+                    return
+                await self._close_socket()
+                last_exc = RuntimeError(
+                    f"closed before Begin (code={self.last_close_code}, "
+                    f"error={self.last_error_text or 'none'})"
+                )
+                print(
+                    f"{track_label(self.track)} startup attempt {attempt}/"
+                    f"{self.startup_max_attempts} closed before Begin "
+                    f"(code={self.last_close_code})"
+                )
+
+            if attempt < self.startup_max_attempts:
+                print(f"{track_label(self.track)} retrying startup in {delay:.1f}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self.backoff_cap)
+
+        raise RuntimeError(
+            f"{self.track} AssemblyAI session failed to start after "
+            f"{self.startup_max_attempts} attempts: {last_exc}"
+        ) from last_exc
+
+    def enqueue_audio(self, audio: bytes) -> None:
+        """Non-blocking enqueue so the Twilio read loop never stalls on one track."""
         if not audio or self._closing or self._fatal:
             return
-        async with self._send_lock:
-            if self._closing or self._fatal:
-                return
-            if not self._ready or self.ws is None:
-                self._append_down_buffer(audio)
-                return
-            self._live_buffer.extend(audio)
-            await self._send_ready_chunks_unlocked()
+        try:
+            self._queue.put_nowait(audio)
+        except asyncio.QueueFull:
+            try:
+                dropped = self._queue.get_nowait()
+                self._record_dropped_bytes(len(dropped), source="queue")
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._queue.put_nowait(audio)
+            except asyncio.QueueFull:
+                self._record_dropped_bytes(len(audio), source="queue")
+
+    async def send_audio(self, audio: bytes) -> None:
+        """Compatibility wrapper around enqueue_audio."""
+        self.enqueue_audio(audio)
 
     async def flush_and_terminate(self) -> None:
+        """Flush buffered audio (with one final reconnect if down), then Terminate."""
         self._closing = True
         self._closing_event.set()
+        self._ready_event.set()
+
+        # Stop the sender task first so only this method touches buffers and ws.send().
+        if self._sender_task and not self._sender_task.done():
+            try:
+                await asyncio.wait_for(self._sender_task, timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
+                self._sender_task.cancel()
+                try:
+                    await self._sender_task
+                except asyncio.CancelledError:
+                    pass
+
+        # Drain any frames left in the queue into the buffer.
+        while not self._queue.empty():
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if self._ready and self.ws is not None:
+                self._live_buffer.extend(item)
+            else:
+                self._append_down_buffer(item)
+
+        # Wait briefly for any in-flight reconnect inside _reader to exit.
         reconnect_task = self._reconnect_task
         if (
             reconnect_task is not None
@@ -143,22 +284,54 @@ class AssemblyAISession:
             and not reconnect_task.done()
         ):
             try:
-                await reconnect_task
-            except asyncio.CancelledError:
+                await asyncio.wait_for(asyncio.shield(reconnect_task), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
                 pass
 
-        async with self._send_lock:
-            if self._down_buffer and self._ready and self.ws is not None:
+        pending_bytes = len(self._down_buffer) + len(self._live_buffer)
+
+        if self._ready and self.ws is not None:
+            if self._down_buffer:
                 self._live_buffer.extend(self._down_buffer)
                 self._down_buffer.clear()
-            await self._flush_remainder_unlocked()
+            await self._flush_all_buffered_audio()
+            await self._terminate_open_session(read_until_termination=False)
+        elif pending_bytes > 0 and not self._fatal:
+            # Make one bounded final reconnect attempt so buffered audio is not lost.
+            await self._cancel_reader_task()
+            await self._final_reconnect_and_flush()
+        elif pending_bytes > 0:
+            print(
+                f"{track_label(self.track)} session failed; lost {pending_bytes} bytes "
+                f"({pending_bytes / BYTES_PER_MS:.0f} ms) of buffered audio"
+            )
+            self._down_buffer.clear()
+            self._live_buffer.clear()
+        elif self.ws is not None:
+            await self._terminate_open_session(read_until_termination=False)
 
-        await self._terminate_open_session(read_until_termination=False)
-        if self._reader_task and not self._reader_task.done():
-            try:
-                await asyncio.wait_for(self._reader_task, timeout=2)
-            except (TimeoutError, asyncio.CancelledError):
-                self._reader_task.cancel()
+        if self.dropped_bytes > 0:
+            print(
+                f"{track_label(self.track)} total audio dropped due to buffer cap: "
+                f"{self.dropped_bytes} bytes ({self.dropped_bytes / BYTES_PER_MS:.0f} ms)"
+            )
+
+        await self._cancel_reader_task()
+        await self._close_socket()
+
+    async def force_abort(self) -> None:
+        """Immediately cancel background tasks and close the socket on timeout/error."""
+        self._closing = True
+        self._closing_event.set()
+        self._ready_event.set()
+        for task in (self._sender_task, self._reader_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        await self._close_socket()
 
     async def force_close(self) -> None:
         """Close the AssemblyAI socket without Terminate so reconnect can be tested."""
@@ -172,6 +345,140 @@ class AssemblyAISession:
             f"{track_label(self.track)} debug: force-closed AssemblyAI session "
             f"close code={ws.close_code}"
         )
+
+    async def _sender(self) -> None:
+        """Drain this track's queue independently without blocking other tracks."""
+        while not self._closing and not self._fatal:
+            if self._ready and self.ws is not None and self._down_buffer:
+                await self._drain_down_buffer()
+                continue
+
+            if not self._ready or self.ws is None:
+                get_task = asyncio.create_task(self._queue.get())
+                ready_task = asyncio.create_task(self._ready_event.wait())
+                close_task = asyncio.create_task(self._closing_event.wait())
+                done, pending = await asyncio.wait(
+                    {get_task, ready_task, close_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                for task in pending:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+                if close_task in done:
+                    if get_task in done and not get_task.cancelled():
+                        self._append_down_buffer(get_task.result())
+                    return
+                if get_task in done and not get_task.cancelled():
+                    self._append_down_buffer(get_task.result())
+                # Drain any other queued frames immediately into the down buffer.
+                while not self._queue.empty() and (not self._ready or self.ws is None):
+                    try:
+                        self._append_down_buffer(self._queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                continue
+
+            # Connected and no down buffer remaining: wait for next frame or close.
+            get_task = asyncio.create_task(self._queue.get())
+            close_task = asyncio.create_task(self._closing_event.wait())
+            done, pending = await asyncio.wait(
+                {get_task, close_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            if close_task in done:
+                if get_task in done and not get_task.cancelled():
+                    self._live_buffer.extend(get_task.result())
+                return
+
+            if get_task in done and not get_task.cancelled():
+                audio = get_task.result()
+                if not self._ready or self.ws is None:
+                    self._append_down_buffer(audio)
+                else:
+                    self._live_buffer.extend(audio)
+                    await self._send_ready_chunks()
+
+    async def _final_reconnect_and_flush(self) -> None:
+        """Attempt one bounded reconnect on hangup to flush buffered audio."""
+        pending = len(self._down_buffer) + len(self._live_buffer)
+        print(
+            f"{track_label(self.track)} hangup during outage with {pending} buffered bytes "
+            f"({pending / BYTES_PER_MS:.0f} ms); attempting one final reconnect"
+        )
+        try:
+            await asyncio.wait_for(
+                self._connect_and_wait_for_begin(),
+                timeout=self.final_reconnect_timeout,
+            )
+        except Exception as exc:
+            lost = len(self._down_buffer) + len(self._live_buffer)
+            print(
+                f"{track_label(self.track)} final reconnect failed ({exc}); "
+                f"lost {lost} bytes ({lost / BYTES_PER_MS:.0f} ms) of buffered audio"
+            )
+            self._down_buffer.clear()
+            self._live_buffer.clear()
+            await self._close_socket()
+            return
+
+        if not self._begin_event.is_set() or self.ws is None:
+            lost = len(self._down_buffer) + len(self._live_buffer)
+            print(
+                f"{track_label(self.track)} final reconnect did not receive Begin; "
+                f"lost {lost} bytes ({lost / BYTES_PER_MS:.0f} ms) of buffered audio"
+            )
+            self._down_buffer.clear()
+            self._live_buffer.clear()
+            await self._close_socket()
+            return
+
+        print(
+            f"{track_label(self.track)} final reconnect succeeded; flushing "
+            f"{pending} buffered bytes"
+        )
+        self._live_buffer[0:0] = self._down_buffer
+        self._down_buffer.clear()
+        await self._flush_all_buffered_audio()
+
+        remaining_lost = len(self._down_buffer) + len(self._live_buffer)
+        if remaining_lost > 0:
+            print(
+                f"{track_label(self.track)} connection closed during final flush; "
+                f"lost {remaining_lost} bytes ({remaining_lost / BYTES_PER_MS:.0f} ms) "
+                "of buffered audio"
+            )
+            self._down_buffer.clear()
+            self._live_buffer.clear()
+
+        await self._terminate_open_session(read_until_termination=True)
+
+    async def _connect_and_wait_for_begin(self) -> None:
+        await self._connect()
+        await self._wait_for_begin(timeout=self.final_reconnect_timeout)
+
+    async def _cancel_reader_task(self) -> None:
+        if self._reader_task and not self._reader_task.done():
+            try:
+                await asyncio.wait_for(self._reader_task, timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
+                self._reader_task.cancel()
+                try:
+                    await self._reader_task
+                except asyncio.CancelledError:
+                    pass
 
     async def _connect(self) -> None:
         self._begin_event = asyncio.Event()
@@ -195,9 +502,10 @@ class AssemblyAISession:
                 self._fatal = True
             raise
         self._ready = False
+        self._ready_event.clear()
 
     async def _reader(self) -> None:
-        while not self._closing and not self._fatal:
+        while not self._fatal:
             try:
                 await self._read_until_closed()
             except asyncio.CancelledError:
@@ -222,6 +530,7 @@ class AssemblyAISession:
                 )
                 self._fatal = True
                 self._ready = False
+                self._ready_event.clear()
                 return
 
             self._reconnect_task = asyncio.current_task()
@@ -246,6 +555,7 @@ class AssemblyAISession:
                 self.last_error_text = close_reason
         finally:
             self._ready = False
+            self._ready_event.clear()
             if self.ws is ws:
                 self.ws = None
 
@@ -272,6 +582,7 @@ class AssemblyAISession:
                 )
             self._ready = True
             self._begin_event.set()
+            self._ready_event.set()
             return
 
         if msg_type == "Turn":
@@ -287,6 +598,8 @@ class AssemblyAISession:
         if msg_type == "Error":
             self.last_error_text = str(data.get("error") or "")
             error_code = data.get("error_code")
+            if isinstance(error_code, int):
+                self.last_close_code = error_code
             print(
                 f"{track_label(self.track)} AssemblyAI Error "
                 f"error_code={error_code} error={self.last_error_text}"
@@ -301,7 +614,7 @@ class AssemblyAISession:
             self._termination_event.set()
 
     async def _reconnect_with_backoff(self) -> None:
-        delay = BACKOFF_START_SECONDS
+        delay = self.backoff_start
         attempt = 0
         while not self._closing and not self._fatal:
             attempt += 1
@@ -319,29 +632,25 @@ class AssemblyAISession:
             try:
                 await self._connect()
                 if self._closing:
-                    await self._terminate_open_session(read_until_termination=True)
+                    await self._close_socket()
                     return
                 try:
-                    await self._wait_for_begin()
+                    await self._wait_for_begin(timeout=self.begin_timeout)
                 except TimeoutError:
                     print(
                         f"{track_label(self.track)} reconnect timed out waiting for Begin"
                     )
-                    if self._closing:
-                        await self._terminate_open_session(read_until_termination=True)
-                        return
                     await self._close_socket()
-                    delay = min(delay * 2, BACKOFF_CAP_SECONDS)
+                    if self._closing:
+                        return
+                    delay = min(delay * 2, self.backoff_cap)
                     continue
-
-                if self._closing:
-                    await self._terminate_open_session(read_until_termination=True)
-                    return
 
                 if self._fatal or is_credential_error(
                     self.last_close_code, self.last_error_text
                 ):
                     self._fatal = True
+                    await self._close_socket()
                     return
 
                 if not self._begin_event.is_set():
@@ -349,29 +658,33 @@ class AssemblyAISession:
                         f"{track_label(self.track)} reconnect closed before Begin"
                     )
                     await self._close_socket()
-                    delay = min(delay * 2, BACKOFF_CAP_SECONDS)
+                    if self._closing:
+                        return
+                    delay = min(delay * 2, self.backoff_cap)
                     continue
 
-                await self._drain_down_buffer()
-                print(f"{track_label(self.track)} reconnected")
                 if self._closing:
-                    await self._terminate_open_session(read_until_termination=True)
+                    # Leave the fresh socket open so flush_and_terminate can flush and Terminate.
+                    return
+
+                print(f"{track_label(self.track)} reconnected")
+                self._ready_event.set()
                 return
             except InvalidStatus:
                 if self._fatal:
                     return
-                delay = min(delay * 2, BACKOFF_CAP_SECONDS)
+                delay = min(delay * 2, self.backoff_cap)
             except Exception as exc:
                 print(f"{track_label(self.track)} reconnect failed: {exc}")
-                delay = min(delay * 2, BACKOFF_CAP_SECONDS)
+                delay = min(delay * 2, self.backoff_cap)
 
-    async def _wait_for_begin(self) -> None:
-        """Read messages until Begin arrives during reconnect."""
+    async def _wait_for_begin(self, *, timeout: float) -> None:
+        """Read messages until Begin arrives."""
         ws = self.ws
         if ws is None:
             raise TimeoutError
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + BEGIN_TIMEOUT_SECONDS
+        deadline = loop.time() + timeout
         try:
             while not self._begin_event.is_set() and not self._fatal:
                 remaining = deadline - loop.time()
@@ -387,43 +700,75 @@ class AssemblyAISession:
             if not self.last_error_text and close_reason:
                 self.last_error_text = close_reason
             self._ready = False
+            self._ready_event.clear()
             self.ws = None
 
     async def _drain_down_buffer(self) -> None:
-        async with self._send_lock:
-            if self._down_buffer:
-                print(
-                    f"{track_label(self.track)} sending {len(self._down_buffer)} "
-                    "buffered bytes after reconnect"
-                )
-                self._live_buffer.extend(self._down_buffer)
-                self._down_buffer.clear()
-            self._ready = True
-            while len(self._live_buffer) >= TARGET_CHUNK_BYTES and self.ws is not None:
-                chunk = bytes(self._live_buffer[:TARGET_CHUNK_BYTES])
-                del self._live_buffer[:TARGET_CHUNK_BYTES]
-                await self.ws.send(chunk)
-                await asyncio.sleep(CATCH_UP_SLEEP_SECONDS)
-            await self._send_ready_chunks_unlocked()
-
-    async def _send_ready_chunks_unlocked(self) -> None:
-        if self.ws is None:
+        if not self._down_buffer or self.ws is None:
             return
-        while len(self._live_buffer) >= TARGET_CHUNK_BYTES:
+        buffered = len(self._down_buffer)
+        print(
+            f"{track_label(self.track)} sending {buffered} "
+            "buffered bytes after reconnect"
+        )
+        self._live_buffer[0:0] = self._down_buffer
+        self._down_buffer.clear()
+
+        while (
+            len(self._live_buffer) >= TARGET_CHUNK_BYTES
+            and self.ws is not None
+            and self._ready
+            and not self._closing
+        ):
             chunk = bytes(self._live_buffer[:TARGET_CHUNK_BYTES])
             del self._live_buffer[:TARGET_CHUNK_BYTES]
             try:
                 await self.ws.send(chunk)
             except ConnectionClosed:
-                # Put the unsent chunk back so reconnect can forward it.
                 self._live_buffer[0:0] = chunk
                 self._append_down_buffer(bytes(self._live_buffer))
                 self._live_buffer.clear()
                 self._ready = False
+                self._ready_event.clear()
+                return
+            if self.catch_up_sleep > 0:
+                await asyncio.sleep(self.catch_up_sleep)
+
+    async def _send_ready_chunks(self) -> None:
+        if self.ws is None:
+            return
+        while len(self._live_buffer) >= TARGET_CHUNK_BYTES and self.ws is not None:
+            chunk = bytes(self._live_buffer[:TARGET_CHUNK_BYTES])
+            del self._live_buffer[:TARGET_CHUNK_BYTES]
+            try:
+                await self.ws.send(chunk)
+            except ConnectionClosed:
+                self._live_buffer[0:0] = chunk
+                self._append_down_buffer(bytes(self._live_buffer))
+                self._live_buffer.clear()
+                self._ready = False
+                self._ready_event.clear()
                 return
 
-    async def _flush_remainder_unlocked(self) -> None:
-        if not self._live_buffer:
+    async def _flush_all_buffered_audio(self) -> None:
+        if self.ws is None or not self._live_buffer:
+            return
+        paced = len(self._live_buffer) > TARGET_CHUNK_BYTES * 2
+        while len(self._live_buffer) >= TARGET_CHUNK_BYTES and self.ws is not None:
+            chunk = bytes(self._live_buffer[:TARGET_CHUNK_BYTES])
+            del self._live_buffer[:TARGET_CHUNK_BYTES]
+            try:
+                await self.ws.send(chunk)
+            except ConnectionClosed:
+                self._live_buffer[0:0] = chunk
+                self._ready = False
+                return
+            if paced and self.catch_up_sleep > 0:
+                await asyncio.sleep(self.catch_up_sleep)
+        await self._flush_remainder()
+
+    async def _flush_remainder(self) -> None:
+        if not self._live_buffer or self.ws is None:
             return
         remainder = bytes(self._live_buffer)
         self._live_buffer.clear()
@@ -431,9 +776,6 @@ class AssemblyAISession:
             remainder = remainder + bytes(
                 [MULAW_SILENCE] * (MIN_CHUNK_BYTES - len(remainder))
             )
-        if self.ws is None:
-            return
-        # Split if padding somehow exceeded the max, which it cannot for a remainder.
         offset = 0
         while offset < len(remainder):
             end = min(offset + MAX_CHUNK_BYTES, len(remainder))
@@ -443,14 +785,31 @@ class AssemblyAISession:
             try:
                 await self.ws.send(piece)
             except ConnectionClosed:
+                self._live_buffer[0:0] = remainder[offset:]
+                self._ready = False
                 return
             offset = end
 
     def _append_down_buffer(self, audio: bytes) -> None:
         self._down_buffer.extend(audio)
-        overflow = len(self._down_buffer) - DOWN_BUFFER_MAX_BYTES
+        overflow = len(self._down_buffer) - self.down_buffer_max_bytes
         if overflow > 0:
             del self._down_buffer[:overflow]
+            self._record_dropped_bytes(overflow, source="buffer")
+
+    def _record_dropped_bytes(self, count: int, *, source: str) -> None:
+        self.dropped_bytes += count
+        # Log the first drop and then once per second of dropped audio (8000 bytes).
+        if (
+            self._last_drop_log_bytes == 0
+            or self.dropped_bytes - self._last_drop_log_bytes >= SAMPLE_RATE
+        ):
+            self._last_drop_log_bytes = self.dropped_bytes
+            print(
+                f"{track_label(self.track)} {source} full; dropped oldest audio "
+                f"(total dropped={self.dropped_bytes} bytes, "
+                f"{self.dropped_bytes / BYTES_PER_MS:.0f} ms)"
+            )
 
     async def _terminate_open_session(self, *, read_until_termination: bool) -> None:
         ws = self.ws
@@ -470,7 +829,7 @@ class AssemblyAISession:
 
         if read_until_termination:
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + TERMINATION_TIMEOUT_SECONDS
+            deadline = loop.time() + self.termination_timeout
             try:
                 while not self._termination_event.is_set():
                     remaining = deadline - loop.time()
@@ -491,7 +850,7 @@ class AssemblyAISession:
             try:
                 await asyncio.wait_for(
                     self._termination_event.wait(),
-                    timeout=TERMINATION_TIMEOUT_SECONDS,
+                    timeout=self.termination_timeout,
                 )
             except TimeoutError:
                 print(f"{track_label(self.track)} timed out waiting for Termination")
@@ -502,6 +861,7 @@ class AssemblyAISession:
         ws = self.ws
         self.ws = None
         self._ready = False
+        self._ready_event.clear()
         if ws is not None:
             try:
                 await ws.close()
