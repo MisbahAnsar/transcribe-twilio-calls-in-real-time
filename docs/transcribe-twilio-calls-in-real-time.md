@@ -5,20 +5,75 @@ description: "Stream a live Twilio call with Media Streams to AssemblyAI's strea
 
 # Transcribe Twilio calls in real time
 
-To transcribe Twilio calls in real time, stream the call audio with Twilio Media Streams to AssemblyAI's streaming API, using the `assemblyai-stt-3-7-realtime` model with `pcm_mulaw` encoding at 8000 Hz. Open one AssemblyAI session for the `inbound` track and one for the `outbound` track so the two sides of the call stay separate. Print each `Turn` transcript as it arrives, then send `{"type": "Terminate"}` when the call ends.
+This guide and companion repo are for Python developers who need live transcripts from phone calls over Twilio Media Streams using AssemblyAI's v3 streaming API. AssemblyAI's streaming quickstart covers a single microphone or file stream, whereas real phone calls require verifying Twilio webhook and WebSocket signatures, decoding 8 kHz mu-law frames, keeping inbound and outbound speakers on separate sessions and queues so one reconnect never stalls the other, and terminating every session cleanly so nothing keeps billing. Use this repo when you want a working, tested Twilio-to-AssemblyAI relay instead of wiring those pieces together from scratch.
 
 - Model ID: `assemblyai-stt-3-7-realtime`
 - Auth header: `Authorization: <YOUR_ASSEMBLYAI_API_KEY>` (raw key, no `Bearer` prefix)
 - Endpoint: `wss://streaming.assemblyai.com/v3/ws`
 - Connection URL: `wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime&encoding=pcm_mulaw&sample_rate=8000`
 
-Minimal working example:
+## What do I need before I start?
+
+- An AssemblyAI API key
+- A Twilio phone number and Auth Token on an upgraded account (trial accounts block `<Stream>`)
+- Python 3.11 or newer
+- ngrok, or another public `https://` URL that can forward to your machine
+
+Set `speech_model=assemblyai-stt-3-7-realtime` on the WebSocket URL. If you omit `speech_model`, AssemblyAI uses the default model `assemblyai-stt-3-7-realtime-agent`. Unrecognized query parameters are ignored, so check `configuration.model` on the `Begin` message.
+
+## How do I set up and run the companion repo?
+
+1. Clone [transcribe-twilio-calls-in-real-time](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time) and install the pinned dependencies:
+
+```bash
+git clone https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time.git
+cd transcribe-twilio-calls-in-real-time
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+If your system `python3` is older than 3.11, use a newer interpreter such as `python3.14 -m venv .venv`.
+
+2. Create `.env` from `.env.example` and set `ASSEMBLYAI_API_KEY` and `TWILIO_AUTH_TOKEN`:
+
+```bash
+cp .env.example .env
+```
+
+`TWILIO_AUTH_TOKEN` is required because `/voice` and `/media` validate `X-Twilio-Signature` on every request by default.
+
+3. Start the server in **Terminal 1**:
+
+```bash
+uvicorn app.main:app --port 8000
+```
+
+4. Start ngrok in **Terminal 2**:
+
+```bash
+ngrok http 8000
+```
+
+Copy the `https://` forwarding URL from Terminal 2, set `PUBLIC_URL` in `.env` to that exact URL, and restart `uvicorn` in Terminal 1. Setting `PUBLIC_URL` ensures Twilio signature validation uses the exact public URL behind ngrok.
+
+5. Point your Twilio number at `/voice`:
+
+In the Twilio Console, open Phone Numbers, Manage, Active numbers, then your number. Under Voice Configuration, set "A call comes in" to Webhook, URL `https://<your-ngrok-host>/voice`, HTTP POST, and save.
+
+6. Place a test call:
+
+Dial your Twilio number from your phone and speak to test an inbound call through `/voice`. Transcripts print in Terminal 1 prefixed with `[inbound ]` or `[outbound]`. To test both tracks with speech on the outbound side too, run `python scripts/make_test_call.py` after setting `TWILIO_ACCOUNT_SID`, `TWILIO_PHONE_NUMBER`, and `TEST_TO_NUMBER` in `.env`.
+
+## What does a minimal single-track example look like?
+
+To see the core Twilio-to-AssemblyAI flow in one file, the minimal example below transcribes a single track (`inbound`). The full [companion repo](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time) extends this pattern to both tracks concurrently, adds Twilio signature validation on `/voice` and `/media`, isolates each track in its own queue and sender task, and handles mid-call reconnects with buffered audio replay.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Start>
-    <Stream url="wss://YOUR-NGROK-DOMAIN/media" track="both_tracks" />
+    <Stream url="wss://YOUR-NGROK-DOMAIN/media" />
   </Start>
   <Pause length="600" />
 </Response>
@@ -45,87 +100,76 @@ ASSEMBLYAI_URL = (
     "&sample_rate=8000"
 )
 
+
 @app.post("/voice")
 async def voice(request: Request):
     host = request.headers["host"]
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Start>
-    <Stream url="wss://{host}/media" track="both_tracks" />
+    <Stream url="wss://{host}/media" />
   </Start>
   <Pause length="600" />
 </Response>"""
     return Response(content=twiml, media_type="application/xml")
 
+
 @app.websocket("/media")
 async def media(ws: WebSocket):
     await ws.accept()
-    sessions, terminated = {}, {}
-    buffers = {"inbound": bytearray(), "outbound": bytearray()}
+    assembly = None
+    terminated = asyncio.Event()
+    buf = bytearray()
 
-    async def open_session(track):
-        assembly = await websockets.connect(
-            ASSEMBLYAI_URL,
-            additional_headers={"Authorization": API_KEY},
-        )
-        sessions[track] = assembly
-        terminated[track] = asyncio.Event()
+    async def read_turns(sock):
+        async for raw in sock:
+            msg = json.loads(raw)
+            if msg.get("type") == "Turn" and msg.get("transcript"):
+                kind = "final" if msg.get("end_of_turn") else "partial"
+                print(f"[inbound] ({kind}) {msg['transcript']}")
+            elif msg.get("type") == "Termination":
+                terminated.set()
 
-        async def read_turns():
-            async for raw in assembly:
-                message = json.loads(raw)
-                if message.get("type") == "Begin":
-                    model = message.get("configuration", {}).get("model")
-                    print(f"[{track}] Begin model={model}")
-                elif message.get("type") == "Turn" and message.get("transcript"):
-                    kind = "final" if message.get("end_of_turn") else "partial"
-                    print(f"[{track}] ({kind}) {message['transcript']}")
-                elif message.get("type") == "Termination":
-                    terminated[track].set()
-
-        asyncio.create_task(read_turns())
-
-    async def close_sessions():
-        for track, assembly in sessions.items():
-            remainder = bytes(buffers[track])
-            if 0 < len(remainder) < 160:
-                remainder += bytes([0xFF] * (160 - len(remainder)))
-            if remainder:
-                await assembly.send(remainder)
-            await assembly.send(json.dumps({"type": "Terminate"}))
-            await terminated[track].wait()
-            await assembly.close()
+    async def close_session():
+        nonlocal assembly
+        if assembly is None:
+            return
+        sock, assembly = assembly, None
+        try:
+            if 0 < len(buf) < 160:
+                buf.extend(bytes([0xFF] * (160 - len(buf))))
+            if buf:
+                await sock.send(bytes(buf))
+                buf.clear()
+            await sock.send(json.dumps({"type": "Terminate"}))
+            await asyncio.wait_for(terminated.wait(), timeout=10)
+        except Exception as exc:
+            print(f"[inbound] close error: {exc}")
+        finally:
+            await sock.close()
 
     try:
         while True:
             event = json.loads(await ws.receive_text())
             if event["event"] == "start":
-                await open_session("inbound")
-                await open_session("outbound")
-            elif event["event"] == "media":
-                track = event["media"]["track"]
-                buffers[track].extend(base64.b64decode(event["media"]["payload"]))
+                assembly = await websockets.connect(
+                    ASSEMBLYAI_URL,
+                    additional_headers={"Authorization": API_KEY},
+                )
+                asyncio.create_task(read_turns(assembly))
+            elif event["event"] == "media" and assembly is not None:
+                buf.extend(base64.b64decode(event["media"]["payload"]))
                 # 8 kHz mu-law: 800 bytes is 100 ms.
-                if len(buffers[track]) >= 800:
-                    await sessions[track].send(bytes(buffers[track][:800]))
-                    del buffers[track][:800]
+                if len(buf) >= 800:
+                    await assembly.send(bytes(buf[:800]))
+                    del buf[:800]
             elif event["event"] == "stop":
-                await close_sessions()
                 break
     except WebSocketDisconnect:
-        await close_sessions()
+        pass
+    finally:
+        await close_session()
 ```
-
-The companion repo is a complete version of this relay, including reconnects and a clean wait for `Termination`. See [How do I run the companion repo?](#how-do-i-run-the-companion-repo).
-
-## What do I need before I start?
-
-- An AssemblyAI API key
-- A Twilio phone number on an upgraded account (trial accounts block `<Stream>`)
-- Python 3.11 or newer
-- ngrok, or another public `https://` URL that can forward to your machine
-
-Set `speech_model=assemblyai-stt-3-7-realtime` on the WebSocket URL. If you omit `speech_model`, AssemblyAI uses the default model `assemblyai-stt-3-7-realtime-agent`. Unrecognized query parameters are ignored, so check `configuration.model` on the `Begin` message.
 
 ## How do I stream a Twilio call to a speech-to-text API?
 
@@ -143,11 +187,13 @@ Point the Twilio number's "A call comes in" webhook at `POST /voice`. Return Twi
 
 `<Start><Stream>` is unidirectional: Twilio forks the call audio to your WebSocket and continues with the next TwiML verb. If no verb follows `<Start><Stream>`, Twilio disconnects the call. `<Pause length="600">` keeps the call open for up to 600 seconds.
 
-Set `track="both_tracks"`. The default `track` value is `inbound_track`, which sends only the inbound side.
+Set `track="both_tracks"` when you want both sides of the call. The default `track` value is `inbound_track`, which sends only the inbound side.
 
 Twilio then opens `wss://YOUR-NGROK-DOMAIN/media` and sends JSON events: `connected`, `start`, `media`, and `stop`. The `url` must be `wss://` and cannot include query string parameters.
 
-Twilio documents this flow in [Media Streams](https://www.twilio.com/docs/voice/media-streams), the [`<Stream>` TwiML reference](https://www.twilio.com/docs/voice/twiml/stream), and [Media Streams WebSocket messages](https://www.twilio.com/docs/voice/media-streams/websocket-messages).
+Validate Twilio's `X-Twilio-Signature` header on both `POST /voice` and `WS /media` using `twilio.request_validator.RequestValidator` before returning TwiML or accepting the WebSocket. Because the server sits behind ngrok, build the signed URL from `PUBLIC_URL`: `https://<your-ngrok-host>/voice` (plus the POST form parameters) for `/voice`, and `wss://<your-ngrok-host>/media` (with empty parameters) for `/media`. Reject missing or invalid signatures before opening any AssemblyAI session so unauthorized callers cannot bill your API key.
+
+Twilio documents this flow in [Media Streams](https://www.twilio.com/docs/voice/media-streams), the [`<Stream>` TwiML reference](https://www.twilio.com/docs/voice/twiml/stream), [Media Streams WebSocket messages](https://www.twilio.com/docs/voice/media-streams/websocket-messages), and [Secure webhooks](https://www.twilio.com/docs/usage/webhooks/webhooks-security).
 
 ## What audio format does Twilio Media Streams send?
 
@@ -177,9 +223,11 @@ From Twilio's point of view, `inbound` is audio Twilio receives from the other p
 
 ## How do I transcribe both sides of the call?
 
-Open two independent AssemblyAI sessions per call, one for `media.track` `inbound` and one for `media.track` `outbound`. Route each decoded payload by `media.track`. Never mix the two tracks into one byte stream.
+Open two independent AssemblyAI sessions concurrently per call, one for `media.track` `inbound` and one for `media.track` `outbound`. Route each decoded payload by `media.track` into that track's own bounded queue, and let a dedicated sender task per track drain and send frames to AssemblyAI. Never mix the two tracks into one byte stream, and never block the Twilio WebSocket read loop on an AssemblyAI send or reconnect.
 
 AssemblyAI recommends creating a separate session for each channel when you transcribe phone calls.
+
+On startup, open both sessions concurrently with `asyncio.gather`, retry transient network or 5xx errors with short backoff, and fail fast with no retries if AssemblyAI rejects the API key (HTTP 401/403 on the handshake, or close code `1008` with an error other than `Too many concurrent sessions`). If one track fails to open, close the other track immediately so it does not stay open.
 
 On a plain inbound call where only the caller talks, Twilio may generate little or no outbound audio, so the outbound transcript can be empty. To capture both sides, place an outbound call that starts the stream, plays a sentence with `<Say>`, then pauses while the other person talks. `<Say>` audio is outbound. The other person's voice is inbound.
 
@@ -223,17 +271,27 @@ See [Network requirements](https://www.assemblyai.com/docs/streaming/network-req
 When Twilio sends `stop`, or when the Twilio WebSocket disconnects:
 
 1. Flush each track buffer. If a remainder is shorter than 20 ms, pad it with mu-law silence (`0xFF`) up to 160 bytes.
-2. Send `{"type": "Terminate"}` to both AssemblyAI sessions.
-3. Keep reading until each session sends `Termination`.
-4. Then close the sockets.
+2. If a track is disconnected during an outage and still has buffered audio, make one final bounded reconnect attempt to flush that audio, or log the exact byte and millisecond count lost if the reconnect fails.
+3. Send `{"type": "Terminate"}` to each AssemblyAI session.
+4. Keep reading until each session sends `Termination`, bounded by a timeout.
+5. Close every socket independently.
 
 Closing the socket right after `Terminate` loses the last transcript. `Termination` is always the last message. After it, AssemblyAI closes with code `1000`.
 
-Streaming is billed on how long the WebSocket stays open. Always terminate both sessions. Sessions that are not terminated stay open and are billed until they auto-close after 3 hours.
+Streaming is billed on how long the WebSocket stays open. Always close every track independently with a timeout so a failed or hanging session on one track never skips terminating the other:
 
 ```python
-await assembly.send(json.dumps({"type": "Terminate"}))
-# Keep reading until a message with type "Termination" arrives.
+async def close_track(track, session):
+    try:
+        await asyncio.wait_for(session.flush_and_terminate(), timeout=15.0)
+    except Exception as exc:
+        print(f"[{track}] close failed or timed out: {exc}")
+        await session.force_abort()
+
+await asyncio.gather(
+    *(close_track(track, session) for track, session in sessions.items()),
+    return_exceptions=True,
+)
 ```
 
 ## How do I handle a dropped connection?
@@ -241,19 +299,21 @@ await assembly.send(json.dumps({"type": "Terminate"}))
 If an AssemblyAI session closes while the call is still active:
 
 1. Log the close code and any `Error` text. AssemblyAI sends `{ "type": "Error", "error_code": ..., "error": "..." }` immediately before it closes on failure.
-2. If the close is retryable, open a new session with the same URL and `Authorization` header. Wait longer after each failure (for example 0.5 s, 1 s, 2 s, 4 s, capped).
-3. While that track is disconnected, keep appending its audio to a short buffer. Cap the buffer, for example at 30 seconds, and drop the oldest bytes if it fills.
-4. After reconnect, send the buffered audio first, then continue with live audio.
+2. Keep the Twilio WebSocket read loop non-blocking: enqueue each decoded frame with `put_nowait` into that track's own bounded queue (for example 1500 frames / 30 seconds). If a long outage fills the queue or down buffer, drop the oldest audio and log the dropped byte count. That way a reconnect and catch-up replay on one track never stalls the other track.
+3. If the close is retryable, open a new session with the same URL and `Authorization` header. Wait longer after each failure (for example 0.5 s, 1 s, 2 s, 4 s, capped at 8 s).
+4. After reconnect, the track's sender task replays the buffered audio at about 1.25x real time, then continues with live audio.
 
 Do not retry a credential or account error. Close code `1008` with text other than the rate-limit message (`Too many concurrent sessions`) means you should fix the API key, token, or account first. Retry `1008` only for the rate limit. Codes `1011`, `3005`, `3006`, `3007`, and `3008` can be followed by a new session after you fix the cause when the docs say to.
 
-If the Twilio socket drops, treat it like `stop`: flush, `Terminate`, wait for `Termination`, then close.
+If the Twilio socket drops, treat it like `stop`: flush (with one bounded final reconnect if a track is down with buffered audio), `Terminate`, wait for `Termination`, then close.
 
-To test recovery, force-close one AssemblyAI session mid-call and confirm that the log shows a reconnect and that transcripts resume. The companion repo exposes `POST /debug/drop-session?track=inbound` for that check.
+To test recovery locally, set `ENABLE_DEBUG_ROUTES=true` in `.env` (it is `false` by default so the route returns 404 in normal use), restart the server, and force-close one AssemblyAI session mid-call with `POST /debug/drop-session?track=inbound`. Confirm that the log shows a reconnect, that the other track keeps transcribing without stalling, and that transcripts resume.
 
 See [Common session errors and closures](https://www.assemblyai.com/docs/streaming/common-session-errors-and-closures).
 
 ## Troubleshooting
+
+**`POST /voice` or `WS /media` returns 403.** Check that `TWILIO_AUTH_TOKEN` in `.env` matches your Twilio account and that `PUBLIC_URL` matches the exact `https://` ngrok URL configured on your Twilio number.
 
 **No `start` event, and the caller hears that Stream is not available on trial accounts.** Twilio trial accounts block `<Stream>`. Upgrade the Twilio account, then place the call again.
 
@@ -264,19 +324,6 @@ See [Common session errors and closures](https://www.assemblyai.com/docs/streami
 **There are inbound transcripts and no outbound transcripts.** On a plain inbound call where only the caller speaks, the outbound track can be silent. Play audio on the call with `<Say>`, or run `scripts/make_test_call.py`, so both tracks carry speech.
 
 **The AssemblyAI session closes with code `3007`.** Each binary frame must hold 20 ms to 1000 ms of audio. At 8000 Hz mu-law that is 160 to 8000 bytes. Send about 800-byte frames, and pad a short remainder to at least 160 bytes before `Terminate`.
-
-## How do I run the companion repo?
-
-Clone [transcribe-twilio-calls-in-real-time](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time), install the pinned requirements, copy `.env.example` to `.env`, and set `ASSEMBLYAI_API_KEY`. Then:
-
-```bash
-uvicorn app.main:app --port 8000
-ngrok http 8000
-```
-
-Set the Twilio number webhook to `https://<your-ngrok-host>/voice` with HTTP POST, then call the number. Transcripts print in the terminal, prefixed with the track.
-
-The README lists the same steps in order: clone, install, add keys, run, expose with ngrok, point the Twilio number at the server, then make a call.
 
 ## Next steps
 
