@@ -346,6 +346,30 @@ class AssemblyAISession:
             f"close code={ws.close_code}"
         )
 
+    async def _wait_for_sender_event(
+        self, *events: asyncio.Future[Any] | asyncio.Event
+    ) -> tuple[set[asyncio.Task[Any]], list[asyncio.Task[Any]]]:
+        """Wait until the queue or one of the events is ready.
+
+        Returns the completed tasks and the waiter tasks in the same order as
+        the arguments: the queue getter first, then each event. If the sender
+        is cancelled while waiting (forced abort), every waiter task is
+        cancelled and awaited here so none is left pending.
+        """
+        waiters: list[asyncio.Task[Any]] = [asyncio.create_task(self._queue.get())]
+        waiters.extend(asyncio.create_task(event.wait()) for event in events)
+        try:
+            done, _ = await asyncio.wait(
+                waiters, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            unfinished = [task for task in waiters if not task.done()]
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                await asyncio.gather(*unfinished, return_exceptions=True)
+        return done, waiters
+
     async def _sender(self) -> None:
         """Drain this track's queue independently without blocking other tracks."""
         while not self._closing and not self._fatal:
@@ -354,20 +378,11 @@ class AssemblyAISession:
                 continue
 
             if not self._ready or self.ws is None:
-                get_task = asyncio.create_task(self._queue.get())
-                ready_task = asyncio.create_task(self._ready_event.wait())
-                close_task = asyncio.create_task(self._closing_event.wait())
-                done, pending = await asyncio.wait(
-                    {get_task, ready_task, close_task},
-                    return_when=asyncio.FIRST_COMPLETED,
+                done, (get_task, ready_task, close_task) = (
+                    await self._wait_for_sender_event(
+                        self._ready_event, self._closing_event
+                    )
                 )
-                for task in pending:
-                    task.cancel()
-                for task in pending:
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
 
                 if close_task in done:
                     if get_task in done and not get_task.cancelled():
@@ -384,19 +399,9 @@ class AssemblyAISession:
                 continue
 
             # Connected and no down buffer remaining: wait for next frame or close.
-            get_task = asyncio.create_task(self._queue.get())
-            close_task = asyncio.create_task(self._closing_event.wait())
-            done, pending = await asyncio.wait(
-                {get_task, close_task},
-                return_when=asyncio.FIRST_COMPLETED,
+            done, (get_task, close_task) = await self._wait_for_sender_event(
+                self._closing_event
             )
-            for task in pending:
-                task.cancel()
-            for task in pending:
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
 
             if close_task in done:
                 if get_task in done and not get_task.cancelled():

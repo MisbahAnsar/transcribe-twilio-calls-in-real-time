@@ -609,3 +609,37 @@ def test_close_timeout_covers_final_reconnect_and_full_buffer_replay() -> None:
         f"close timeout {SESSION_CLOSE_TIMEOUT_SECONDS}s is shorter than the "
         f"worst-case final flush of {worst_case:.1f}s"
     )
+
+
+@pytest.mark.asyncio
+async def test_force_abort_leaves_no_sender_waiter_tasks() -> None:
+    async with FakeAssemblyAIServer() as srv:
+        for drop_first in (False, True):
+            session = AssemblyAISession(
+                "inbound",
+                "test_key",
+                "assemblyai-stt-3-7-realtime",
+                ws_base=srv.ws_base,
+                backoff_start=30.0,
+            )
+            await session.start()
+            if drop_first:
+                # Session down: the sender waits on the queue, ready, and close events.
+                await session.force_close()
+            await asyncio.sleep(0.2)
+            waiters_before = [
+                task
+                for task in asyncio.all_tasks()
+                if not task.done()
+                and task.get_coro().__qualname__ in ("Queue.get", "Event.wait")
+            ]
+            assert waiters_before, "expected the sender to be waiting before abort"
+            await session.force_abort()
+            await asyncio.sleep(0)
+            leaked = [
+                task
+                for task in asyncio.all_tasks()
+                if not task.done()
+                and task.get_coro().__qualname__ in ("Queue.get", "Event.wait")
+            ]
+            assert leaked == [], f"leaked waiter tasks after force_abort: {leaked}"

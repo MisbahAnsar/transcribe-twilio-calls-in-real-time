@@ -85,6 +85,18 @@ curl -X POST "http://127.0.0.1:8000/debug/drop-session?track=inbound"
 
 The server logs the close, reconnects with backoff, sends audio buffered while the session was down without stalling the outbound track, and transcripts resume.
 
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASSEMBLYAI_API_KEY` | required | AssemblyAI API key, sent as the raw `Authorization` header. |
+| `TWILIO_AUTH_TOKEN` | required | Validates `X-Twilio-Signature` on `/voice` and `/media`. If it is missing, both routes reject every request. |
+| `PUBLIC_URL` | empty | Public `https://` tunnel URL. Set it so signature validation uses the exact URL Twilio signs. |
+| `ASSEMBLYAI_SPEECH_MODEL` | `assemblyai-stt-3-7-realtime` | Streaming model sent on the AssemblyAI WebSocket URL. |
+| `VALIDATE_TWILIO_SIGNATURE` | `true` | Signature validation is strict by default. Set it to `false` only for local testing with unsigned requests, and never on a public URL, because anyone could then open AssemblyAI sessions on your API key. |
+| `ENABLE_DEBUG_ROUTES` | `false` | `POST /debug/drop-session` returns 404 unless this is `true`. Enable it only while testing reconnects. |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_PHONE_NUMBER`, `TEST_TO_NUMBER` | empty | Only used by `scripts/make_test_call.py` to place an outbound test call. |
+
 ## Running tests
 
 Install the dev dependencies and run pytest:

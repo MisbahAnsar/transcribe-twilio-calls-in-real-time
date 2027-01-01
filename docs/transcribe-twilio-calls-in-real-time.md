@@ -67,7 +67,7 @@ Dial your Twilio number from your phone and speak to test an inbound call throug
 
 ## What does a minimal single-track example look like?
 
-To see the core Twilio-to-AssemblyAI flow in one file, the minimal example below transcribes a single track (`inbound`). The full [companion repo](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time) extends this pattern to both tracks concurrently, adds Twilio signature validation on `/voice` and `/media`, isolates each track in its own queue and sender task, and handles mid-call reconnects with buffered audio replay.
+To see the core Twilio-to-AssemblyAI flow in one file, the minimal example below transcribes a single track (`inbound`). The full [companion repo](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time) extends this pattern to both tracks concurrently, isolates each track in its own queue and sender task, and handles mid-call reconnects with buffered audio replay.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,15 +84,19 @@ import asyncio
 import base64
 import json
 import os
+from urllib.parse import parse_qsl
 
 import websockets
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
+from twilio.request_validator import RequestValidator
 
 load_dotenv()
 app = FastAPI()
 API_KEY = os.environ["ASSEMBLYAI_API_KEY"]
+PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")  # https://your-ngrok-host
+validator = RequestValidator(os.environ["TWILIO_AUTH_TOKEN"])
 ASSEMBLYAI_URL = (
     "wss://streaming.assemblyai.com/v3/ws"
     "?speech_model=assemblyai-stt-3-7-realtime"
@@ -103,7 +107,11 @@ ASSEMBLYAI_URL = (
 
 @app.post("/voice")
 async def voice(request: Request):
-    host = request.headers["host"]
+    form = dict(parse_qsl((await request.body()).decode()))
+    url = PUBLIC_URL + "/voice" + (f"?{request.url.query}" if request.url.query else "")
+    if not validator.validate(url, form, request.headers.get("x-twilio-signature", "")):
+        return Response("Forbidden", status_code=403)
+    host = PUBLIC_URL.removeprefix("https://")
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Start>
@@ -116,6 +124,11 @@ async def voice(request: Request):
 
 @app.websocket("/media")
 async def media(ws: WebSocket):
+    wss = PUBLIC_URL.replace("https://", "wss://", 1) + "/media"
+    sig = ws.headers.get("x-twilio-signature", "")
+    if not (validator.validate(wss, {}, sig) or validator.validate(wss + "/", {}, sig)):
+        await ws.close(code=1008)  # Rejected with HTTP 403 before any AssemblyAI session opens.
+        return
     await ws.accept()
     assembly = None
     terminated = asyncio.Event()
@@ -126,7 +139,7 @@ async def media(ws: WebSocket):
             msg = json.loads(raw)
             if msg.get("type") == "Turn" and msg.get("transcript"):
                 kind = "final" if msg.get("end_of_turn") else "partial"
-                print(f"[inbound] ({kind}) {msg['transcript']}")
+                print(f"[inbound] ({kind}) {msg['transcript']}", flush=True)
             elif msg.get("type") == "Termination":
                 terminated.set()
 
@@ -144,7 +157,7 @@ async def media(ws: WebSocket):
             await sock.send(json.dumps({"type": "Terminate"}))
             await asyncio.wait_for(terminated.wait(), timeout=10)
         except Exception as exc:
-            print(f"[inbound] close error: {exc}")
+            print(f"[inbound] close error: {exc}", flush=True)
         finally:
             await sock.close()
 
