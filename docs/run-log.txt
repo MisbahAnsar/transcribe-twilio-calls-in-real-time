@@ -82,7 +82,7 @@ INFO:     127.0.0.1:57343 - "POST /debug/drop-session?track=inbound HTTP/1.1" 20
 
 ===== Inbound call via /voice (January 1, 2027) =====
 Date: January 1, 2027 (call around 3:53 PM IST)
-Setup: branch devrel-feedback at commit b291196, VALIDATE_TWILIO_SIGNATURE strict (default), ENABLE_DEBUG_ROUTES off (default)
+Setup: commit b291196, VALIDATE_TWILIO_SIGNATURE strict (default), ENABLE_DEBUG_ROUTES off (default)
 Command: uvicorn app.main:app --port 8000, exposed with a cloudflared quick tunnel (HTTPS/WSS), PUBLIC_URL set to the tunnel URL
 Test call: a person dialed the Twilio number from a mobile phone. Twilio sent a signed POST /voice to the number's "A call comes in" webhook, received the <Start><Stream track="both_tracks"> TwiML, and opened the signed WS /media connection. Twilio reported the call as direction inbound, status completed, duration 43 s.
 Versions: Python 3.14.7, fastapi 0.168.3, uvicorn 0.58.0, websockets 17.4, python-dotenv 1.2.4, twilio 9.14.1

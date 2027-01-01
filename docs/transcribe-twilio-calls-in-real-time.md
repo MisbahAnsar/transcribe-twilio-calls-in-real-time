@@ -67,7 +67,7 @@ Dial your Twilio number from your phone and speak to test an inbound call throug
 
 ## What does a minimal single-track example look like?
 
-To see the core Twilio-to-AssemblyAI flow in one file, the minimal example below transcribes a single track (`inbound`). The full [companion repo](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time) extends this pattern to both tracks concurrently, isolates each track in its own queue and sender task, and handles mid-call reconnects with buffered audio replay.
+The minimal example below transcribes a single track (`inbound`), which carries the caller's audio and is the default when `<Stream>` has no `track` attribute. To run it, save it as `minimal.py` in the repo root, set `PUBLIC_URL` in `.env`, and start `uvicorn minimal:app --port 8000` instead of the companion server.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -94,95 +94,63 @@ from twilio.request_validator import RequestValidator
 
 load_dotenv()
 app = FastAPI()
-API_KEY = os.environ["ASSEMBLYAI_API_KEY"]
-PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")  # https://your-ngrok-host
+PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")
+WSS_URL = PUBLIC_URL.replace("https://", "wss://", 1) + "/media"
+ASSEMBLYAI_URL = "wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime&encoding=pcm_mulaw&sample_rate=8000"
 validator = RequestValidator(os.environ["TWILIO_AUTH_TOKEN"])
-ASSEMBLYAI_URL = (
-    "wss://streaming.assemblyai.com/v3/ws"
-    "?speech_model=assemblyai-stt-3-7-realtime"
-    "&encoding=pcm_mulaw"
-    "&sample_rate=8000"
-)
+
+
+def valid(conn, params=None):
+    sig = conn.headers.get("x-twilio-signature", "")
+    urls = [WSS_URL, WSS_URL + "/"] if isinstance(conn, WebSocket) else [PUBLIC_URL + "/voice"]
+    return any(validator.validate(url, params or {}, sig) for url in urls)
 
 
 @app.post("/voice")
 async def voice(request: Request):
-    form = dict(parse_qsl((await request.body()).decode()))
-    url = PUBLIC_URL + "/voice" + (f"?{request.url.query}" if request.url.query else "")
-    if not validator.validate(url, form, request.headers.get("x-twilio-signature", "")):
+    if not valid(request, dict(parse_qsl((await request.body()).decode(), keep_blank_values=True))):
         return Response("Forbidden", status_code=403)
-    host = PUBLIC_URL.removeprefix("https://")
-    twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Start>
-    <Stream url="wss://{host}/media" />
-  </Start>
-  <Pause length="600" />
-</Response>"""
-    return Response(content=twiml, media_type="application/xml")
+    twiml = f'<Response><Start><Stream url="{WSS_URL}" /></Start><Pause length="600" /></Response>'
+    return Response(twiml, media_type="application/xml")
 
 
 @app.websocket("/media")
 async def media(ws: WebSocket):
-    wss = PUBLIC_URL.replace("https://", "wss://", 1) + "/media"
-    sig = ws.headers.get("x-twilio-signature", "")
-    if not (validator.validate(wss, {}, sig) or validator.validate(wss + "/", {}, sig)):
-        await ws.close(code=1008)  # Rejected with HTTP 403 before any AssemblyAI session opens.
+    if not valid(ws):
+        await ws.close(code=1008)
         return
     await ws.accept()
-    assembly = None
-    terminated = asyncio.Event()
-    buf = bytearray()
+    async with websockets.connect(ASSEMBLYAI_URL, additional_headers={"Authorization": os.environ["ASSEMBLYAI_API_KEY"]}) as assembly:
+        terminated = asyncio.Event()
 
-    async def read_turns(sock):
-        async for raw in sock:
-            msg = json.loads(raw)
-            if msg.get("type") == "Turn" and msg.get("transcript"):
-                kind = "final" if msg.get("end_of_turn") else "partial"
-                print(f"[inbound] ({kind}) {msg['transcript']}", flush=True)
-            elif msg.get("type") == "Termination":
-                terminated.set()
+        async def read_turns():
+            async for raw in assembly:
+                msg = json.loads(raw)
+                if msg.get("type") == "Turn" and msg.get("transcript"):
+                    kind = "final" if msg.get("end_of_turn") else "partial"
+                    print(f"[inbound] ({kind}) {msg['transcript']}", flush=True)
+                elif msg.get("type") == "Termination":
+                    terminated.set()
 
-    async def close_session():
-        nonlocal assembly
-        if assembly is None:
-            return
-        sock, assembly = assembly, None
+        reader = asyncio.create_task(read_turns())
+        buf = bytearray()
         try:
-            if 0 < len(buf) < 160:
-                buf.extend(bytes([0xFF] * (160 - len(buf))))
-            if buf:
-                await sock.send(bytes(buf))
-                buf.clear()
-            await sock.send(json.dumps({"type": "Terminate"}))
-            await asyncio.wait_for(terminated.wait(), timeout=10)
-        except Exception as exc:
-            print(f"[inbound] close error: {exc}", flush=True)
+            while (event := json.loads(await ws.receive_text()))["event"] != "stop":
+                if event["event"] == "media":
+                    buf.extend(base64.b64decode(event["media"]["payload"]))
+                    if len(buf) >= 800:
+                        await assembly.send(bytes(buf))
+                        buf.clear()
+        except WebSocketDisconnect:
+            pass
         finally:
-            await sock.close()
-
-    try:
-        while True:
-            event = json.loads(await ws.receive_text())
-            if event["event"] == "start":
-                assembly = await websockets.connect(
-                    ASSEMBLYAI_URL,
-                    additional_headers={"Authorization": API_KEY},
-                )
-                asyncio.create_task(read_turns(assembly))
-            elif event["event"] == "media" and assembly is not None:
-                buf.extend(base64.b64decode(event["media"]["payload"]))
-                # 8 kHz mu-law: 800 bytes is 100 ms.
-                if len(buf) >= 800:
-                    await assembly.send(bytes(buf[:800]))
-                    del buf[:800]
-            elif event["event"] == "stop":
-                break
-    except WebSocketDisconnect:
-        pass
-    finally:
-        await close_session()
+            if buf:
+                await assembly.send(bytes(buf) + b"\xff" * max(0, 160 - len(buf)))
+            await assembly.send(json.dumps({"type": "Terminate"}))
+            await asyncio.wait_for(terminated.wait(), timeout=10)
 ```
+
+This example verifies the Twilio signature on both routes before it opens an AssemblyAI session, sends audio in chunks of at least 100 ms, and waits up to 10 seconds for `Termination` after sending `Terminate`. For the production version, use [`app/`](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time/tree/main/app), which transcribes both tracks concurrently, gives each track its own queue and sender task, retries transient startup errors, and reconnects mid-call with buffered audio replay.
 
 ## How do I stream a Twilio call to a speech-to-text API?
 
