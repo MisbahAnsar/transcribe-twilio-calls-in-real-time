@@ -144,10 +144,15 @@ async def media(ws: WebSocket):
         except WebSocketDisconnect:
             pass
         finally:
-            if buf:
-                await assembly.send(bytes(buf) + b"\xff" * max(0, 160 - len(buf)))
-            await assembly.send(json.dumps({"type": "Terminate"}))
-            await asyncio.wait_for(terminated.wait(), timeout=10)
+            try:
+                if buf:
+                    await assembly.send(bytes(buf) + b"\xff" * max(0, 160 - len(buf)))
+                await assembly.send(json.dumps({"type": "Terminate"}))
+                await asyncio.wait_for(terminated.wait(), timeout=10)
+            except Exception as exc:
+                print(f"[inbound] close error: {type(exc).__name__}: {exc}", flush=True)
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 ```
 
 This example verifies the Twilio signature on both routes before it opens an AssemblyAI session, sends audio in chunks of at least 100 ms, and waits up to 10 seconds for `Termination` after sending `Terminate`. For the production version, use [`app/`](https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time/tree/main/app), which transcribes both tracks concurrently, gives each track its own queue and sender task, retries transient startup errors, and reconnects mid-call with buffered audio replay.
