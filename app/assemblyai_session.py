@@ -299,7 +299,18 @@ class AssemblyAISession:
         elif pending_bytes > 0 and not self._fatal:
             # Make one bounded final reconnect attempt so buffered audio is not lost.
             await self._cancel_reader_task()
-            await self._final_reconnect_and_flush()
+            if self._ready and self.ws is not None:
+                # The background reconnect finished while it was being stopped.
+                if self._down_buffer:
+                    self._live_buffer[0:0] = self._down_buffer
+                    self._down_buffer.clear()
+                await self._flush_all_buffered_audio()
+                await self._terminate_open_session(read_until_termination=False)
+            else:
+                # Close a reconnect socket that opened but never received Begin,
+                # so it is not left open when the final reconnect replaces it.
+                await self._close_socket()
+                await self._final_reconnect_and_flush()
         elif pending_bytes > 0:
             print(
                 f"{track_label(self.track)} session failed; lost {pending_bytes} bytes "

@@ -643,3 +643,157 @@ async def test_force_abort_leaves_no_sender_waiter_tasks() -> None:
                 and task.get_coro().__qualname__ in ("Queue.get", "Event.wait")
             ]
             assert leaked == [], f"leaked waiter tasks after force_abort: {leaked}"
+
+
+# ---------------------------------------------------------------------------
+# Line-by-line review: no AssemblyAI socket is left open on hangup or errors
+# ---------------------------------------------------------------------------
+
+
+def _open_server_sockets(srv: FakeAssemblyAIServer) -> int:
+    return sum(1 for ws in srv.active_sockets.values() if int(ws.state) == 1)
+
+
+async def _hangup_while_reconnect_waits_for_begin(pending_frames: int) -> FakeAssemblyAIServer:
+    srv = FakeAssemblyAIServer()
+    await srv.__aenter__()
+    session = AssemblyAISession(
+        "inbound",
+        "test_key",
+        "assemblyai-stt-3-7-realtime",
+        ws_base=srv.ws_base,
+        backoff_start=0.1,
+        backoff_cap=0.1,
+        catch_up_sleep=0.0,
+    )
+    await session.start()
+    # Drop the session, then make the reconnect connect but stall before Begin.
+    srv.begin_delay = 5.0
+    await session.force_close()
+    await asyncio.sleep(0.6)
+    assert session.ws is not None and not session._ready
+    for _ in range(pending_frames):
+        session.enqueue_audio(bytes([0xAB] * 160))
+    await asyncio.sleep(0.05)
+    srv.begin_delay = 0.0
+    await session.flush_and_terminate()
+    await asyncio.sleep(0.3)
+    return srv
+
+
+@pytest.mark.asyncio
+async def test_hangup_closes_reconnect_socket_that_never_received_begin() -> None:
+    srv = await _hangup_while_reconnect_waits_for_begin(pending_frames=5)
+    try:
+        assert _open_server_sockets(srv) == 0
+        # Buffered audio is still flushed and terminated on the final reconnect.
+        assert srv.connections[-1]["bytes"] == 800
+        assert srv.connections[-1]["terminated"] is True
+    finally:
+        await srv.__aexit__(None, None, None)
+
+
+class _FakeTwilioSocket:
+    def __init__(self, messages: list[Any]) -> None:
+        self.messages = list(messages)
+        self.headers = {"host": "localhost:8000"}
+        self.url = type("U", (), {"path": "/media", "query": "", "scheme": "ws"})()
+
+    async def accept(self) -> None:
+        pass
+
+    async def close(self, code: int = 1000) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        if self.messages:
+            return self.messages.pop(0)
+        raise WebSocketDisconnect(1000)
+
+
+@pytest.mark.asyncio
+async def test_media_stops_sessions_when_handler_fails_or_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VALIDATE_TWILIO_SIGNATURE", "false")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "test_key")
+    start = json.dumps(
+        {"event": "start", "start": {"callSid": "CA-CLEANUP", "tracks": ["inbound", "outbound"]}}
+    )
+    real_connect = websockets.connect
+
+    async with FakeAssemblyAIServer() as srv:
+
+        async def patched_connect(url: str, **kwargs: Any) -> Any:
+            return await real_connect(srv.ws_base + "?" + url.split("?", 1)[1], **kwargs)
+
+        monkeypatch.setattr(websockets, "connect", patched_connect)
+
+        # An unexpected error inside the handler still terminates both sessions.
+        class FailingSocket(_FakeTwilioSocket):
+            async def receive_text(self) -> str:
+                if self.messages:
+                    return self.messages.pop(0)
+                raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            await app_main.media(FailingSocket([start]))
+        await asyncio.sleep(0.3)
+        assert len(srv.connections) == 2
+        assert _open_server_sockets(srv) == 0
+        assert all(c["terminated"] for c in srv.connections)
+
+        # Server shutdown cancels the handler; sessions are still terminated.
+        gate = asyncio.Event()
+
+        class BlockingSocket(_FakeTwilioSocket):
+            async def receive_text(self) -> str:
+                if self.messages:
+                    return self.messages.pop(0)
+                await gate.wait()
+                raise WebSocketDisconnect(1000)
+
+        task = asyncio.create_task(app_main.media(BlockingSocket([start])))
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.3)
+        assert len(srv.connections) == 4
+        assert _open_server_sockets(srv) == 0
+        assert all(c["terminated"] for c in srv.connections)
+
+
+@pytest.mark.asyncio
+async def test_media_ignores_malformed_frames_and_duplicate_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VALIDATE_TWILIO_SIGNATURE", "false")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "test_key")
+    start = json.dumps(
+        {"event": "start", "start": {"callSid": "CA-MALFORMED", "tracks": ["inbound", "outbound"]}}
+    )
+    real_connect = websockets.connect
+
+    async with FakeAssemblyAIServer() as srv:
+
+        async def patched_connect(url: str, **kwargs: Any) -> Any:
+            return await real_connect(srv.ws_base + "?" + url.split("?", 1)[1], **kwargs)
+
+        monkeypatch.setattr(websockets, "connect", patched_connect)
+        socket = _FakeTwilioSocket(
+            [
+                start,
+                "[1, 2]",
+                json.dumps({"event": "media", "media": "not-an-object"}),
+                json.dumps({"event": "media", "media": {"track": "inbound", "payload": "abcde"}}),
+                start,
+                json.dumps({"event": "stop"}),
+            ]
+        )
+        await app_main.media(socket)
+        await asyncio.sleep(0.3)
+        # Only the first start opened sessions, and both closed cleanly.
+        assert len(srv.connections) == 2
+        assert _open_server_sockets(srv) == 0
+        assert all(c["terminated"] for c in srv.connections)

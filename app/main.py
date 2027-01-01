@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -214,9 +215,12 @@ async def media(websocket: WebSocket) -> None:
         while True:
             raw = await websocket.receive_text()
             try:
-                message: dict[str, Any] = json.loads(raw)
+                message = json.loads(raw)
             except json.JSONDecodeError:
                 print("ignored non-JSON Twilio frame")
+                continue
+            if not isinstance(message, dict):
+                print("ignored Twilio frame that is not a JSON object")
                 continue
 
             event = message.get("event")
@@ -232,7 +236,14 @@ async def media(websocket: WebSocket) -> None:
                     print("ASSEMBLYAI_API_KEY is missing; cannot open streaming sessions")
                     await websocket.close()
                     return
-                start = message.get("start") or {}
+                start = message.get("start")
+                if not isinstance(start, dict):
+                    start = {}
+                if call is not None:
+                    # Twilio sends start once per stream; ignore a duplicate so the
+                    # sessions already open for this call are not orphaned.
+                    print("ignored duplicate start event")
+                    continue
                 call = CallSession(api_key=api_key, speech_model=speech_model_from_env())
                 try:
                     await call.start(start)
@@ -246,8 +257,9 @@ async def media(websocket: WebSocket) -> None:
                 continue
 
             if event == "media":
-                if call is not None:
-                    await call.on_media(message.get("media") or {})
+                media_event = message.get("media")
+                if call is not None and isinstance(media_event, dict):
+                    await call.on_media(media_event)
                 continue
 
             if event == "stop":
@@ -260,6 +272,12 @@ async def media(websocket: WebSocket) -> None:
             await call.stop()
     finally:
         if call is not None:
+            # Covers unexpected errors and server shutdown, not just stop/disconnect,
+            # so no AssemblyAI session is left open and billing.
+            try:
+                await asyncio.shield(call.stop())
+            except Exception as exc:
+                print(f"error while stopping call sessions: {exc}")
             _active_calls.pop(call.call_sid, None)
             if _latest_call_sid == call.call_sid:
                 _latest_call_sid = None

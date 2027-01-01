@@ -87,7 +87,11 @@ class CallSession:
         payload = media.get("payload")
         if track not in VALID_TRACKS or not payload:
             return
-        audio = base64.b64decode(payload)
+        try:
+            audio = base64.b64decode(payload)
+        except (ValueError, TypeError):
+            print(f"{track_label(track)} ignored media payload that is not valid base64")
+            return
         logged = self._media_size_logs.get(track, 0)
         if logged < MEDIA_SIZE_LOG_LIMIT:
             print(
