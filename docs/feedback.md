@@ -1,6 +1,6 @@
 # Feedback and trade-offs
 
-Notes from building this sample and running a real call on December 21, 2026, with `assemblyai-stt-3-7-realtime` and Twilio Media Streams.
+Notes from building this sample and running real calls on December 21, 2026 (outbound test call) and January 1, 2027 (inbound call through `/voice`), with `assemblyai-stt-3-7-realtime` and Twilio Media Streams.
 
 - **Auth header.** Both AssemblyAI's streaming WebSocket API and its pre-recorded REST API expect the raw API key in `Authorization: <API_KEY>`, with no `Bearer` prefix. Developers coming from other APIs that use `Authorization: Bearer <token>` can still add `Bearer` by habit and get rejected at connect time, so the guide states the raw header on the first screen.
 - **Chunk size.** Twilio sends each track as 160-byte (20 ms) `audio/x-mulaw` frames, and the Media Streams docs do not say how long each `media` payload is. The live log confirms 160 bytes (20.0 ms) per payload. The server buffers each track to 800 bytes (100 ms) before sending, and pads a short trailing frame with mu-law silence (`0xFF`) up to 160 bytes, so the last audio is flushed within AssemblyAI's 20 ms to 1000 ms chunk range.

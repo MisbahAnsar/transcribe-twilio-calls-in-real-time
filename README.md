@@ -108,7 +108,7 @@ pytest -v
 
 ## Verification
 
-- [docs/run-log.txt](docs/run-log.txt): server log from a real Twilio call made from a fresh clone on December 21, 2026. It shows live transcripts for the inbound and outbound tracks, a forced AssemblyAI disconnect mid-call with automatic reconnect and replay of buffered audio, and Terminate followed by Termination for both sessions when the call ended.
+- [docs/run-log.txt](docs/run-log.txt): server logs from two real Twilio calls. The outbound call section, recorded from a fresh clone on December 21, 2026, shows live transcripts for the inbound and outbound tracks, a forced AssemblyAI disconnect mid-call with automatic reconnect and replay of buffered audio, and Terminate followed by Termination for both sessions when the call ended. The inbound call section, recorded on January 1, 2027, shows a call placed by dialing the Twilio number, a manual unsigned `POST /voice` check rejected with 403, the signed `POST /voice` from Twilio accepted with 200, the signed `/media` WebSocket accepted, inbound transcripts, and Terminate followed by Termination for both sessions when the caller hung up.
 - [docs/feedback.md](docs/feedback.md): trade-offs and notes on what was confusing in the AssemblyAI and Twilio docs while building and testing this sample.
 
 ## Troubleshooting

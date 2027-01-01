@@ -1,3 +1,4 @@
+===== Outbound call (December 21, 2026) =====
 Run log: Transcribe Twilio calls in real time
 Date: December 21, 2026 (call started 11:36 PM IST)
 Setup: fresh clone of commit d001f90 from https://github.com/MisbahAnsar/transcribe-twilio-calls-in-real-time
@@ -77,3 +78,92 @@ INFO:     127.0.0.1:57343 - "POST /debug/drop-session?track=inbound HTTP/1.1" 20
 [inbound ] session Termination: 34s audio
 [outbound] sent Terminate
 [outbound] session Termination: 65s audio
+
+
+===== Inbound call via /voice (January 1, 2027) =====
+Date: January 1, 2027 (call around 3:53 PM IST)
+Setup: branch devrel-feedback at commit b291196, VALIDATE_TWILIO_SIGNATURE strict (default), ENABLE_DEBUG_ROUTES off (default)
+Command: uvicorn app.main:app --port 8000, exposed with a cloudflared quick tunnel (HTTPS/WSS), PUBLIC_URL set to the tunnel URL
+Test call: a person dialed the Twilio number from a mobile phone. Twilio sent a signed POST /voice to the number's "A call comes in" webhook, received the <Start><Stream track="both_tracks"> TwiML, and opened the signed WS /media connection. Twilio reported the call as direction inbound, status completed, duration 43 s.
+Versions: Python 3.14.7, fastapi 0.168.3, uvicorn 0.58.0, websockets 17.4, python-dotenv 1.2.4, twilio 9.14.1
+
+Notes:
+- The POST /voice 403 "missing X-Twilio-Signature header" near the start is a manual unsigned curl check through the public tunnel, sent before the call to confirm that signature validation rejects unsigned requests. It is not part of the call.
+- The two GET /health lines are setup checks made before the call.
+- Only the caller spoke, so the outbound track carried no speech and produced no outbound transcripts. Both sessions still opened and closed cleanly.
+- Transcript text is kept exactly as the model produced it, including "Nizba Ansari".
+- No phone numbers, API keys, or tokens appear in this log.
+
+===== Server startup =====
+INFO:     Started server process [27428]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+
+===== Live call CA089de6a41e7287a1a26bcc7179d7e201 =====
+INFO:     127.0.0.1:56519 - "GET /health HTTP/1.1" 200 OK
+INFO:     103.49.113.232:0 - "GET /health HTTP/1.1" 200 OK
+POST /voice rejected: missing X-Twilio-Signature header
+INFO:     103.49.113.232:0 - "POST /voice HTTP/1.1" 403 Forbidden
+POST /voice returning Stream url=wss://clocks-choice-documents-smilies.trycloudflare.com/media
+INFO:     32.200.165.106:0 - "POST /voice HTTP/1.1" 200 OK
+INFO:     98.91.251.170:0 - "WebSocket /media" [accepted]
+INFO:     connection open
+Twilio Media Stream connected protocol=Call version=0.2.0
+[call CA089de6a41e7287a1a26bcc7179d7e201] stream started, tracks=['inbound', 'outbound']
+[call CA089de6a41e7287a1a26bcc7179d7e201] mediaFormat encoding=audio/x-mulaw sampleRate=8000 channels=1
+[outbound] session Begin id=efe7c9a8-43c9-4700-b211-90512da57ce9, model=assemblyai-stt-3-7-realtime
+[inbound ] session Begin id=19e486ed-4527-4822-8664-89654d6f3ee7, model=assemblyai-stt-3-7-realtime
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[outbound] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] media payload decoded to 160 bytes (20.0 ms)
+[inbound ] (partial) Hi.
+[inbound ] (partial) Hi, this is Sorry.
+[inbound ] (partial) Hi, this is Mis Ansari calling in to test
+[inbound ] (partial) Hi, this is Mis Ansari calling in to test real-time transcription.
+[inbound ] (partial) Hi, this is Mis calling in to test real-time transcription on an in.
+[inbound ] (partial) Hi, this is Mis calling in to test real-time transcription on an inbound.
+[inbound ] (partial) Hi, this is Mis calling in test real-time transcription on an inbound Twilio call.
+[inbound ] Hi, this is Nizba Ansari calling in to test real-time transcription on an inbound Twilio call.
+[inbound ] (partial) ill stream.
+[inbound ] (partial) Julio streams my voice over
+[inbound ] (partial) ilio streams my voice over a WebSocket on the.
+[inbound ] (partial) Trilio streams my voice over a WebSocket on the inbound tag.
+[inbound ] Twilio streams my voice over a WebSocket on the inbound track.
+[inbound ] (partial) And the server for
+[inbound ] (partial) And the server forwards it to assembly
+[inbound ] (partial) And the server forwards it to assembly AIs.
+[inbound ] (partial) And the server forwards it to AssemblyAI's universal streaming.
+[inbound ] (partial) And the server forwards The2 assembly universal model as.
+[inbound ] (partial) And the server forwards To assembly AI's universal streaming model as 8 kHz new
+[inbound ] (partial) And the server forwards To assembly AI's Universal streaming model as 8 kHzohertz new law.
+[inbound ] (partial) And the server forwards To assembly AI's Universal streaming model as 8 kHzohertz new law.
+[inbound ] And the server forwards it to AssemblyAI's universal streaming model as 8 kHz mu-law.
+[inbound ] (partial) Audio with
+[inbound ] (partial) Audio with
+[inbound ] (partial) Audio with no conversion.
+[inbound ] (partial) Audio with no conversion, each track has its
+[inbound ] (partial) Audio with no conversion. each track has its own queue.
+[inbound ] (partial) Audio with no conversion. each track has its own queue.
+[inbound ] Audio with no conversion. Each track has its own queue.
+[inbound ] (partial) And it's
+[inbound ] (partial) And its own session.
+[inbound ] (partial) And its own session, so a slow reconnect.
+[inbound ] (partial) And its own session, so a slow reconnect on one-track level.
+[inbound ] (partial) And its own , so a slow reconnect on one track never blocks the other.
+[inbound ] (partial) And its own , so never.
+[inbound ] (partial) And its own , So a slow reconnect on one track never blocks the other. This is the final sentence.
+[inbound ] (partial) And its own , So a slow reconnect on one track never this is the I
+[inbound ] (partial) And its own , So a slow reconnect on one track never this is the I
+[inbound ] (partial) And its own , So a slow reconnect on one track never This is the final sentence I up sessions.
+[inbound ] (partial) And its own , So a slow reconnect on one track never This is the final sentence when I hang up, both sessions should close cleanly.
+[inbound ] (partial) And its own , So a slow reconnect on one track never This is the final sentence when I hang up, both sessions should close cleanly.
+[inbound ] And its own session, so a slow reconnect on one track never blocks the other. This is the final sentence. When I hang up, both sessions should close cleanly.
+[call CA089de6a41e7287a1a26bcc7179d7e201] stream stopped, terminating sessions
+[inbound ] sent Terminate
+[outbound] sent Terminate
+[outbound] session Termination: 43s audio
+[inbound ] session Termination: 43s audio
