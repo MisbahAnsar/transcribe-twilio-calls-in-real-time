@@ -283,7 +283,7 @@ Streaming is billed on how long the WebSocket stays open. Always close every tra
 ```python
 async def close_track(track, session):
     try:
-        await asyncio.wait_for(session.flush_and_terminate(), timeout=15.0)
+        await asyncio.wait_for(session.flush_and_terminate(), timeout=60.0)
     except Exception as exc:
         print(f"[{track}] close failed or timed out: {exc}")
         await session.force_abort()

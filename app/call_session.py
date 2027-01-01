@@ -16,7 +16,10 @@ from app.assemblyai_session import (
 VALID_TRACKS = ("inbound", "outbound")
 # Log decoded payload sizes for the first few media messages of each track.
 MEDIA_SIZE_LOG_LIMIT = 3
-SESSION_CLOSE_TIMEOUT_SECONDS = 15.0
+# Upper bound for closing one track. A hangup during an outage can spend up to
+# about 4 s stopping tasks, 5 s on the final reconnect, about 24 s replaying a
+# full 30 s buffer at 1.25x real time, and 10 s waiting for Termination.
+SESSION_CLOSE_TIMEOUT_SECONDS = 60.0
 
 
 class CallSession:

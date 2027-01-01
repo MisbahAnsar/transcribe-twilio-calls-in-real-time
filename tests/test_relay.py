@@ -545,3 +545,67 @@ async def test_startup_fails_fast_on_close_1008_invalid_api_key() -> None:
 
         # Must not retry an Invalid API key 1008.
         assert srv.connect_attempts == 1
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: WSS trailing-slash signature, strict toggle, close budget
+# ---------------------------------------------------------------------------
+
+
+def test_media_accepts_signature_over_url_with_trailing_slash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", TEST_AUTH_TOKEN)
+    monkeypatch.setenv("PUBLIC_URL", TEST_PUBLIC_URL)
+    monkeypatch.setenv("VALIDATE_TWILIO_SIGNATURE", "true")
+
+    client = TestClient(app_main.app)
+    headers = _signed_headers("wss://example.ngrok-free.app/media/")
+    with client.websocket_connect("/media", headers=headers) as ws:
+        ws.send_text(json.dumps({"event": "connected", "protocol": "Call", "version": "1.0.0"}))
+        ws.send_text(json.dumps({"event": "stop"}))
+
+    # A signature over a different path is still rejected.
+    bad = _signed_headers("wss://example.ngrok-free.app/other/")
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/media", headers=bad):
+            pass
+
+
+def test_signature_toggle_typo_keeps_validation_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", TEST_AUTH_TOKEN)
+    monkeypatch.setenv("PUBLIC_URL", TEST_PUBLIC_URL)
+    client = TestClient(app_main.app)
+    form = {"CallSid": "CA123", "Direction": "inbound"}
+
+    monkeypatch.setenv("VALIDATE_TWILIO_SIGNATURE", "flase")
+    assert client.post("/voice", data=form).status_code == 403
+
+    monkeypatch.setenv("VALIDATE_TWILIO_SIGNATURE", "false")
+    assert client.post("/voice", data=form).status_code == 200
+
+
+def test_close_timeout_covers_final_reconnect_and_full_buffer_replay() -> None:
+    from app.assemblyai_session import (
+        BYTES_PER_MS,
+        CATCH_UP_SLEEP_SECONDS,
+        DOWN_BUFFER_MAX_BYTES,
+        FINAL_RECONNECT_TIMEOUT_SECONDS,
+        TARGET_CHUNK_BYTES,
+        TERMINATION_TIMEOUT_SECONDS,
+    )
+    from app.call_session import SESSION_CLOSE_TIMEOUT_SECONDS
+
+    replay_chunks = DOWN_BUFFER_MAX_BYTES / TARGET_CHUNK_BYTES
+    worst_case = (
+        2.0  # waiting for the sender task to stop
+        + 2.0  # waiting for an in-flight reconnect to exit
+        + FINAL_RECONNECT_TIMEOUT_SECONDS
+        + replay_chunks * CATCH_UP_SLEEP_SECONDS
+        + TERMINATION_TIMEOUT_SECONDS
+    )
+    assert DOWN_BUFFER_MAX_BYTES / BYTES_PER_MS == 30_000
+    assert SESSION_CLOSE_TIMEOUT_SECONDS >= worst_case, (
+        f"close timeout {SESSION_CLOSE_TIMEOUT_SECONDS}s is shorter than the "
+        f"worst-case final flush of {worst_case:.1f}s"
+    )

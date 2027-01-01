@@ -73,6 +73,14 @@ def build_signed_ws_url(websocket: WebSocket) -> str:
     return url
 
 
+def with_trailing_slash(url: str) -> str:
+    """Return the same URL with a trailing slash on the path."""
+    path, sep, query = url.partition("?")
+    if path.endswith("/"):
+        return url
+    return f"{path}/{sep}{query}"
+
+
 def parse_form_params(body: bytes) -> dict[str, Any]:
     """Parse application/x-www-form-urlencoded POST parameters for signature checks."""
     params: dict[str, Any] = {}
@@ -90,13 +98,23 @@ def parse_form_params(body: bytes) -> dict[str, Any]:
     return params
 
 
+def signature_validation_enabled() -> bool:
+    """Validation is on unless VALIDATE_TWILIO_SIGNATURE is explicitly false."""
+    raw = (os.getenv("VALIDATE_TWILIO_SIGNATURE") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def validate_twilio_signature(
     url: str,
     params: dict[str, Any],
     signature: str | None,
+    *alternate_urls: str,
 ) -> tuple[bool, str]:
-    """Validate X-Twilio-Signature unless explicitly disabled for local testing."""
-    if not _env_flag("VALIDATE_TWILIO_SIGNATURE", default=True):
+    """Validate X-Twilio-Signature unless explicitly disabled for local testing.
+
+    Accepts the signature if it matches url or any alternate_urls.
+    """
+    if not signature_validation_enabled():
         return True, ""
     auth_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
     if not auth_token:
@@ -104,9 +122,10 @@ def validate_twilio_signature(
     if not signature:
         return False, "missing X-Twilio-Signature header"
     validator = RequestValidator(auth_token)
-    if not validator.validate(url, params, signature):
-        return False, f"invalid X-Twilio-Signature for {url}"
-    return True, ""
+    for candidate in (url, *alternate_urls):
+        if validator.validate(candidate, params, signature):
+            return True, ""
+    return False, f"invalid X-Twilio-Signature for {url}"
 
 
 def stream_twiml(stream_url: str) -> str:
@@ -178,7 +197,11 @@ async def media(websocket: WebSocket) -> None:
     global _latest_call_sid
     signed_url = build_signed_ws_url(websocket)
     signature = websocket.headers.get("x-twilio-signature")
-    ok, reason = validate_twilio_signature(signed_url, {}, signature)
+    # Twilio notes that voice WSS handshake signatures can be computed over the
+    # URL with a trailing slash, so accept either form.
+    ok, reason = validate_twilio_signature(
+        signed_url, {}, signature, with_trailing_slash(signed_url)
+    )
     if not ok:
         print(f"WS /media rejected: {reason}")
         await websocket.close(code=1008)
